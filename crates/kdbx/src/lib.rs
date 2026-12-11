@@ -328,6 +328,13 @@ impl KdbxBridge {
     fn save(&self, db: &Database) -> Result<()> {
         let dir = self.path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
+        // KeePassXC writes KDBX 4.0, but the library can only write the current minor
+        // version (4.1, readable by KeePassXC 2.7+ and KeePassDX). Upgrade a copy so the
+        // in-memory change detection isn't affected.
+        let mut db = db.clone();
+        db.upgrade().map_err(|e| {
+            anyhow::anyhow!("{e}; open and save the file once with KeePassXC as KDBX 4 to convert it")
+        })?;
         let mut buf = Vec::new();
         db.save(&mut buf, self.key()?).context("encrypting kdbx")?;
         if self.path.exists() {
@@ -809,5 +816,29 @@ fn apply_times(t: &mut keepass::db::Times, want: &Times) {
     }
     if expires && to_ms(Some(t.expiry)) != secs(want.expires) {
         t.expiry = from_ms(want.expires);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saves_databases_written_by_keepassxc_as_kdbx_4_0() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db"), automerge::ActorId::random()).unwrap();
+        let vault = Arc::new(irohmerge_core::vault::Vault::new(store.clone()));
+        vault.init(b"v").unwrap();
+        vault.store_secret(PASSWORD_SECRET, b"k").unwrap();
+        let pw = Arc::new(Passwords::new(store.clone(), vault));
+        let bridge = KdbxBridge::new(pw, store, dir.path().join("x.kdbx"), None);
+        let mut db = Database::new();
+        if let KdfConfig::Argon2 { version, .. } = db.config.kdf_config.clone() {
+            db.config.kdf_config = KdfConfig::Argon2id { iterations: 1, memory: 1 << 20, parallelism: 1, version };
+        }
+        db.config.version = keepass::config::DatabaseVersion::KDB4(0);
+        bridge.save(&db).unwrap();
+        let reopened = bridge.open().unwrap().unwrap();
+        assert!(matches!(reopened.config.version, keepass::config::DatabaseVersion::KDB4(1)));
     }
 }
