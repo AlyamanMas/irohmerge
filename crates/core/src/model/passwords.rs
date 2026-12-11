@@ -215,11 +215,10 @@ fn read_field_all(doc: &AutoCommit, fields: &ObjId, name: &str) -> Result<Vec<En
     let mut out = Vec::new();
     // get_all returns conflicting values with the winner last.
     for (v, id) in doc.get_all(fields, name)?.into_iter().rev() {
-        if let Value::Object(ObjType::Map) = v {
-            if let Some(e) = read_enc(doc, &id)? {
+        if let Value::Object(ObjType::Map) = v
+            && let Some(e) = read_enc(doc, &id)? {
                 out.push(e);
             }
-        }
     }
     Ok(out)
 }
@@ -575,8 +574,11 @@ struct RawItem {
     times: Times,
     icon: Option<i64>,
     fields: Vec<(String, EncValue)>,
-    history: Vec<(String, i64, Vec<(String, EncValue)>)>,
+    history: Vec<RawHistory>,
 }
+
+/// A history entry as stored: id, time and encrypted fields.
+type RawHistory = (String, i64, Vec<(String, EncValue)>);
 
 fn read_raw(d: &AutoCommit) -> Result<RawItem> {
     let kind = match get_str(d, &ROOT, "kind")?.as_deref() {

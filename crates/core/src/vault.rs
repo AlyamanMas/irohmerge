@@ -267,11 +267,10 @@ impl Vault {
     /// Erase the bytes of tombstoned keys that are no longer referenced.
     pub fn collect_garbage(&self, doc: &DocId, referenced: &HashSet<KeyId>) -> Result<()> {
         for (id, rec) in self.records(doc)? {
-            if let KeyRecord::Tombstone(Some(_)) = rec {
-                if !referenced.contains(&id) {
+            if let KeyRecord::Tombstone(Some(_)) = rec
+                && !referenced.contains(&id) {
                     self.put_record(doc, &id, &KeyRecord::Tombstone(None))?;
                 }
-            }
         }
         Ok(())
     }

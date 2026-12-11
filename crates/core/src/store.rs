@@ -109,7 +109,7 @@ impl Store {
         create: bool,
     ) -> Result<Option<&'a mut AutoCommit>> {
         let key = (c, *id);
-        if !cache.contains_key(&key) {
+        if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(key) {
             let tx = self.db.begin_read()?;
             let table = tx.open_table(DOCS)?;
             let doc = match table.get(doc_key(c, id).as_str())? {
@@ -119,7 +119,7 @@ impl Store {
                 None if create => AutoCommit::new().with_actor(self.actor.clone()),
                 None => return Ok(None),
             };
-            cache.insert(key, doc);
+            e.insert(doc);
         }
         Ok(cache.get_mut(&key))
     }
