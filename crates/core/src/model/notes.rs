@@ -11,7 +11,7 @@ use std::path::{Component, Path};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use automerge::{AutoCommit, ObjId, ObjType, ROOT, ReadDoc, ScalarValue, Value, transaction::Transactable};
+use automerge::{AutoCommit, ChangeHash, ObjId, ObjType, ROOT, ReadDoc, ScalarValue, Value, transaction::Transactable};
 
 use crate::ids::{Collection, DocId};
 use crate::store::{Origin, Store};
@@ -25,6 +25,8 @@ pub struct Note {
     pub content: String,
     pub deleted: bool,
     pub modified: i64,
+    /// The document version this content belongs to.
+    pub heads: Vec<ChangeHash>,
 }
 
 /// Check that a note path is a safe relative path ending in `.md`: no absolute paths, no
@@ -79,7 +81,8 @@ fn get_str(d: &AutoCommit, key: &str) -> Result<Option<String>> {
     })
 }
 
-fn read_note(id: &DocId, d: &AutoCommit) -> Result<Note> {
+fn read_note(id: &DocId, d: &mut AutoCommit) -> Result<Note> {
+    let heads = d.get_heads();
     let content = match content_obj(d)? {
         Some(t) => d.text(&t)?,
         None => String::new(),
@@ -89,7 +92,7 @@ fn read_note(id: &DocId, d: &AutoCommit) -> Result<Note> {
         Some((Value::Scalar(s), _)) => s.as_i64().unwrap_or(0),
         _ => 0,
     };
-    Ok(Note { id: *id, path: get_str(d, "path")?.unwrap_or_default(), content, deleted, modified })
+    Ok(Note { id: *id, path: get_str(d, "path")?.unwrap_or_default(), content, deleted, modified, heads })
 }
 
 pub struct Notes {
@@ -151,6 +154,40 @@ impl Notes {
         })
     }
 
+    /// The document's current heads, to remember which version an external copy (a file)
+    /// was based on.
+    pub fn heads(&self, id: &DocId) -> Result<Vec<ChangeHash>> {
+        self.store.heads(C, id)
+    }
+
+    /// Apply an edit made to an external copy that was based on version `base`.
+    ///
+    /// The edit is computed against `base`, not the current content, and merged in. So if
+    /// other devices changed the note in the meantime, both edits are kept instead of the
+    /// external copy overwriting theirs.
+    pub fn edit_from(&self, id: &DocId, base: &[ChangeHash], content: &str, origin: Origin) -> Result<()> {
+        self.store.update(C, id, origin, |d| {
+            let mut fork = match d.fork_at(base) {
+                Ok(f) if !base.is_empty() => f,
+                // Unknown base (e.g. it was never recorded): fall back to the current state.
+                _ => d.fork(),
+            }
+            // A fresh actor: the fork must not reuse sequence numbers of this device's actor.
+            .with_actor(automerge::ActorId::random());
+            let t = match content_obj(&fork)? {
+                Some(t) => t,
+                None => fork.put_object(ROOT, "content", ObjType::Text)?,
+            };
+            if fork.text(&t)? != content {
+                fork.update_text(&t, content)?;
+                fork.put(ROOT, "modified", now_ms())?;
+            }
+            fork.commit();
+            d.merge(&mut fork)?;
+            Ok(())
+        })
+    }
+
     pub fn set_path(&self, id: &DocId, path: &str, origin: Origin) -> Result<()> {
         validate_path(path)?;
         self.store.update(C, id, origin, |d| {
@@ -206,5 +243,19 @@ mod tests {
         let mut d = b.read(C, &id, |d| d.fork()).unwrap().unwrap();
         a.update(C, &id, Origin::Local("t"), |x| Ok(x.merge(&mut d)?)).unwrap();
         assert_eq!(na.read(&id).unwrap().unwrap().content, "line one, edited\nline two\nline three\n");
+    }
+
+    #[test]
+    fn external_edit_merges_with_newer_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("a"), automerge::ActorId::random()).unwrap();
+        let n = Notes::new(s);
+        let id = n.create("n.md", "a\nb\n", Origin::Local("t")).unwrap();
+        let base = n.heads(&id).unwrap();
+        // Someone else edits the note after the file was written...
+        n.set_content(&id, "a\nb\nc\n", Origin::Local("t")).unwrap();
+        // ... while the file, still based on the old version, was edited too.
+        n.edit_from(&id, &base, "A\nb\n", Origin::Local("t")).unwrap();
+        assert_eq!(n.read(&id).unwrap().unwrap().content, "A\nb\nc\n");
     }
 }
