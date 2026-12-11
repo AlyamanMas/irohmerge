@@ -3,8 +3,7 @@ import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
-import 'package:mobile_scanner/mobile_scanner.dart';
-import 'package:qr_flutter/qr_flutter.dart';
+import 'package:flutter_zxing/scanner.dart';
 
 import '../main.dart';
 import '../src/rust/api.dart' as rust;
@@ -158,7 +157,7 @@ class _Qr extends StatelessWidget {
     return Container(
       color: Colors.white,
       padding: const EdgeInsets.all(12),
-      child: QrImageView(data: data, size: 220, backgroundColor: Colors.white),
+      child: BarcodeView(data, width: 220),
     );
   }
 }
@@ -345,10 +344,12 @@ class _ScanCodeState extends State<_ScanCode> {
   @override
   Widget build(BuildContext context) {
     return Stack(children: [
-      MobileScanner(
+      // zxing-cpp (the engine Binary Eye uses): fast and fully open source.
+      BarcodeScanner(
+        template: const ScannerTemplate.minimal(),
         onDetect: (capture) {
-          final value = capture.barcodes.firstOrNull?.rawValue;
-          if (_handled || value == null || !value.startsWith('irohmerge:pair')) return;
+          final value = capture.barcode.text;
+          if (_handled || !value.startsWith('irohmerge:pair')) return;
           _handled = true;
           _join(context, value).whenComplete(() => _handled = false);
         },

@@ -37,10 +37,9 @@ dependencies:
   cupertino_icons: ^1.0.8
   flutter_rust_bridge: 2.13.0
   dynamic_color: ^2.1.0
-  qr_flutter: ^4.1.0
-  mobile_scanner: ^7.5.1
   flutter_secure_storage: ^11.2.0
   path_provider: ^2.1.6
+  flutter_zxing: ^4.2.0
 
 dev_dependencies:
   flutter_test:
