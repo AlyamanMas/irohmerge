@@ -213,6 +213,24 @@ impl Config {
         self.socket.as_deref().map(expand).unwrap_or_else(irohmerge_ipc::default_socket)
     }
 
+    pub fn to_app_config(&self) -> Result<irohmerge_app::AppConfig> {
+        let mut c = irohmerge_app::AppConfig::new(self.data_dir()?, self.device_name());
+        c.relay = self.network.relay.clone();
+        c.mdns = self.network.mdns;
+        c.n0_discovery = self.network.n0_discovery;
+        c.collections = self.collections.enabled();
+        c.notes_folder = self.notes.folder.as_deref().map(expand);
+        c.kdbx = self.passwords.kdbx.as_deref().map(expand);
+        c.kdbx_keyfile = self.passwords.keyfile.as_deref().map(expand);
+        c.unlock_key_file = self.passwords.unlock_key_file.as_deref().map(expand);
+        c.dav = self.dav.enable.then(|| irohmerge_app::DavConfig {
+            listen: self.dav.listen,
+            username: self.dav.username.clone(),
+            password_file: self.dav.password_file.as_deref().map(expand),
+        });
+        Ok(c)
+    }
+
     pub fn device_name(&self) -> String {
         self.device_name.clone().unwrap_or_else(|| {
             std::fs::read_to_string("/etc/hostname")

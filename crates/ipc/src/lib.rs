@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use irohmerge_core::Collection;
 use irohmerge_core::node::{InviteInfo, Status};
+pub use irohmerge_app::{DavInfo, HistoryEntry, HistoryList, PasswordSummary};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use zeroize::Zeroizing;
@@ -45,42 +46,6 @@ pub enum Request {
     History { entry: String, reveal: bool },
     DeleteHistory { entry: String, ids: Option<Vec<String>> },
     DavInfo,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct PasswordSummary {
-    pub id: String,
-    pub title: String,
-    pub username: String,
-    pub group: String,
-    pub history: usize,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct HistoryEntry {
-    pub id: String,
-    /// Unix time in milliseconds.
-    pub time: i64,
-    /// Fields that differ from the entry's current values.
-    pub changed: Vec<String>,
-    /// Field values, only filled when revealing.
-    pub values: Vec<(String, String)>,
-    pub unreadable: Vec<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct HistoryList {
-    pub id: String,
-    pub title: String,
-    pub entries: Vec<HistoryEntry>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct DavInfo {
-    pub enabled: bool,
-    pub url: String,
-    pub username: String,
-    pub password: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
