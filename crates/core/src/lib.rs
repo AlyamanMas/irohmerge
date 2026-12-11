@@ -2,6 +2,7 @@
 
 pub mod crypto;
 pub mod ids;
+pub mod model;
 pub mod store;
 pub mod vault;
 
