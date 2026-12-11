@@ -59,6 +59,12 @@ struct Shadow {
     history: BTreeMap<String, String>,
 }
 
+/// On-disk form of a shadow, tagged so the format can evolve.
+#[derive(Serialize, Deserialize)]
+enum Stored {
+    V1(Shadow),
+}
+
 /// An item as found in the file, in CRDT terms.
 #[derive(Debug, Clone)]
 struct Snap {
@@ -291,7 +297,8 @@ impl KdbxBridge {
     fn shadows(&self) -> Result<HashMap<DocId, Shadow>> {
         let mut out = HashMap::new();
         for (k, v) in self.store.kv_scan(SHADOW, "")? {
-            out.insert(k.parse()?, postcard::from_bytes(&v)?);
+            let Stored::V1(s) = postcard::from_bytes(&v).context("unreadable kdbx shadow")?;
+            out.insert(k.parse()?, s);
         }
         Ok(out)
     }
@@ -385,7 +392,7 @@ impl KdbxBridge {
             let empty = BTreeMap::new();
             let s = Self::shadow_of(&key, snap, history_map.get(&snap.id).unwrap_or(&empty));
             if shadows.get(&snap.id) != Some(&s) {
-                self.store.kv_put(SHADOW, &snap.id.to_hex(), &postcard::to_stdvec(&s)?)?;
+                self.store.kv_put(SHADOW, &snap.id.to_hex(), &postcard::to_stdvec(&Stored::V1(s.clone()))?)?;
             }
         }
         for id in shadows.keys().filter(|id| !live.contains(id)) {
