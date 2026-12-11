@@ -74,5 +74,11 @@ val cargoNdk = tasks.register<Exec>("cargoNdk") {
     inputs.dir(repo.resolve("crates"))
     inputs.file(repo.resolve("Cargo.lock"))
     outputs.dir(projectDir.resolve("src/main/jniLibs"))
+    // Dependencies that are themselves cdylibs (iroh) get copied too; only ours is used.
+    doLast {
+        projectDir.resolve("src/main/jniLibs").walk()
+            .filter { it.isFile && it.name.endsWith(".so") && it.name != "libirohmerge_ffi.so" }
+            .forEach { it.delete() }
+    }
 }
 tasks.named("preBuild") { dependsOn(cargoNdk) }
