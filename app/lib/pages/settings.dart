@@ -1,4 +1,5 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../main.dart';
@@ -50,7 +51,24 @@ class _SettingsPageState extends State<SettingsPage> {
     });
   }
 
-  bool get _dirty => _d.toSettings() != _saved;
+  // The generated Settings compares lists by identity, so compare by content here.
+  bool get _dirty {
+    final a = _d.toSettings(), b = _saved!;
+    return !listEquals(a.relayUrls, b.relayUrls) ||
+        a.deviceName != b.deviceName ||
+        a.relayMode != b.relayMode ||
+        a.mdns != b.mdns ||
+        a.port != b.port ||
+        a.passwords != b.passwords ||
+        a.notes != b.notes ||
+        a.contacts != b.contacts ||
+        a.calendars != b.calendars ||
+        a.notesFolder != b.notesFolder ||
+        a.kdbxPath != b.kdbxPath ||
+        a.kdbxKeyfile != b.kdbxKeyfile ||
+        a.davEnabled != b.davEnabled ||
+        a.davPort != b.davPort;
+  }
 
   Future<void> _apply() async {
     setState(() => _busy = true);
