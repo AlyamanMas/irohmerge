@@ -1,0 +1,21 @@
+[package]
+name = "irohmerge-dav"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local CalDAV/CardDAV server for irohmerge"
+
+[dependencies]
+irohmerge-core = { path = "../core" }
+anyhow.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+quick-xml.workspace = true
+data-encoding.workspace = true
+axum = "0.8"
+
+[dev-dependencies]
+tempfile.workspace = true
+automerge.workspace = true
+reqwest = { version = "0.13", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
