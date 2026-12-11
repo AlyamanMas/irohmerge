@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use automerge::{AutoCommit, ObjId, ObjType, ROOT, ReadDoc, ScalarValue, Value, transaction::Transactable};
+use automerge::{AutoCommit, ChangeHash, ObjId, ObjType, ROOT, ReadDoc, ScalarValue, Value, transaction::Transactable};
 use serde::{Deserialize, Serialize};
 
 use crate::ical::{self, Component};
@@ -68,6 +68,8 @@ impl DavKind {
 }
 
 pub const DEFAULT_BOOK: &str = "default";
+/// Versions of items that clients keeping their own copies last received.
+const BASES: &str = "dav-bases";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Book {
@@ -448,6 +450,21 @@ impl Dav {
         if_none_match: bool,
         origin: Origin,
     ) -> Result<String> {
+        self.put_inner(kind, book, href, data, if_match, if_none_match, None, origin)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn put_inner(
+        &self,
+        kind: DavKind,
+        book: &str,
+        href: &str,
+        data: &str,
+        if_match: Option<&str>,
+        if_none_match: bool,
+        base: Option<&[ChangeHash]>,
+        origin: Origin,
+    ) -> Result<String> {
         validate_name(href)?;
         if self.book(kind, book)?.is_none() {
             bail!(DavError::NotFound);
@@ -486,10 +503,71 @@ impl Dav {
             if is_true(d, &ROOT, "deleted")? {
                 d.put(ROOT, "deleted", false)?;
             }
-            let root = get_map(d, &ROOT, "root")?.context("missing root")?;
-            write_component(d, &root, &comp)
+            match base.filter(|b| !b.is_empty()).map(|b| d.fork_at(b)) {
+                // Apply the new version relative to the one the client started from, so
+                // properties changed elsewhere in the meantime aren't reverted.
+                Some(Ok(fork)) => {
+                    let mut fork = fork.with_actor(automerge::ActorId::random());
+                    let root = get_map(&fork, &ROOT, "root")?.context("missing root")?;
+                    write_component(&mut fork, &root, &comp)?;
+                    fork.commit();
+                    d.merge(&mut fork)?;
+                    Ok(())
+                }
+                _ => {
+                    let root = get_map(d, &ROOT, "root")?.context("missing root")?;
+                    write_component(d, &root, &comp)
+                }
+            }
         })?;
         Ok(self.get_by_id(kind, &id)?.map(|(_, e)| e).unwrap_or_default())
+    }
+
+    /// Like [`Dav::get`], for a client that keeps its own copy (like the Android contacts
+    /// provider): remembers which version `consumer` received, so a later
+    /// [`Dav::put_tracked`] can merge the client's changes instead of overwriting.
+    pub fn get_tracked(&self, consumer: &str, kind: DavKind, book: &str, href: &str) -> Result<Option<(String, String)>> {
+        let Some(meta) = self.find(kind, book, href)? else { return Ok(None) };
+        let r = self
+            .store
+            .read(kind.collection(), &meta.id, |d| -> Result<Option<(String, String, Vec<ChangeHash>)>> {
+                let heads = d.get_heads();
+                let Some(root) = get_map(d, &ROOT, "root")? else { return Ok(None) };
+                let data = read_component(d, &root)?.serialize();
+                let etag = etag_of(&data);
+                Ok(Some((data, etag, heads)))
+            })?
+            .transpose()?
+            .flatten();
+        let Some((data, etag, heads)) = r else { return Ok(None) };
+        let record = (etag.clone(), heads.iter().map(|h| h.0).collect::<Vec<[u8; 32]>>());
+        self.store.kv_put(BASES, &format!("{consumer}/{}", meta.id.to_hex()), &postcard::to_stdvec(&record)?)?;
+        Ok(Some((data, etag)))
+    }
+
+    /// Store a client's version of an item that it based on version `base_etag` (as
+    /// returned by [`Dav::get_tracked`]). Without a known base this is a plain put.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_tracked(
+        &self,
+        consumer: &str,
+        kind: DavKind,
+        book: &str,
+        href: &str,
+        data: &str,
+        base_etag: Option<&str>,
+        origin: Origin,
+    ) -> Result<String> {
+        let base = match (base_etag, self.find(kind, book, href)?) {
+            (Some(etag), Some(meta)) => self
+                .store
+                .kv_get(BASES, &format!("{consumer}/{}", meta.id.to_hex()))?
+                .and_then(|b| postcard::from_bytes::<(String, Vec<[u8; 32]>)>(&b).ok())
+                .filter(|(e, _)| e == etag)
+                .map(|(_, heads)| heads.into_iter().map(ChangeHash).collect::<Vec<_>>()),
+            _ => None,
+        };
+        self.put_inner(kind, book, href, data, None, false, base.as_deref(), origin)
     }
 
     pub fn delete_item(&self, kind: DavKind, book: &str, href: &str, if_match: Option<&str>, origin: Origin) -> Result<()> {
@@ -586,6 +664,28 @@ mod tests {
         let (db, _) = b.get(k, DEFAULT_BOOK, "e1.ics").unwrap().unwrap();
         assert_eq!(da, db);
         assert!(da.contains("SUMMARY:Planning") && da.contains("LOCATION:Room 2"), "{da}");
+    }
+
+    #[test]
+    fn tracked_put_merges_with_changes_made_since_the_client_downloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, dav) = setup(&dir, "a");
+        let k = DavKind::Calendars;
+        dav.put(k, DEFAULT_BOOK, "e1.ics", EV, None, false, Origin::Local("t")).unwrap();
+        // The phone downloads the event...
+        let (on_phone, etag) = dav.get_tracked("phone", k, DEFAULT_BOOK, "e1.ics").unwrap().unwrap();
+        // ... another device moves it to another room ...
+        dav.put(k, DEFAULT_BOOK, "e1.ics", &EV.replace("Room 1", "Room 2"), None, false, Origin::Local("t")).unwrap();
+        // ... while the phone renames it, uploading its whole (stale) copy.
+        dav.put_tracked("phone", k, DEFAULT_BOOK, "e1.ics", &on_phone.replace("Meeting", "Planning"), Some(&etag), Origin::Local("t"))
+            .unwrap();
+        let (data, _) = dav.get(k, DEFAULT_BOOK, "e1.ics").unwrap().unwrap();
+        assert!(data.contains("SUMMARY:Planning") && data.contains("LOCATION:Room 2"), "{data}");
+
+        // With an unknown base it's a plain replace.
+        dav.put_tracked("phone", k, DEFAULT_BOOK, "e1.ics", EV, Some("unknown"), Origin::Local("t")).unwrap();
+        let (data, _) = dav.get(k, DEFAULT_BOOK, "e1.ics").unwrap().unwrap();
+        assert!(data.contains("SUMMARY:Meeting") && data.contains("LOCATION:Room 1"), "{data}");
     }
 
     #[test]

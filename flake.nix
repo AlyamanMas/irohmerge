@@ -3,10 +3,20 @@
 
   inputs = {
     nixpkgs.url = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz";
+    # Rust toolchains with Android targets, for the app. Fetched as a tarball rather than
+    # with github: so it doesn't count against the GitHub API rate limit.
+    fenix = {
+      url = "https://github.com/nix-community/fenix/archive/main.tar.gz";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      fenix,
+    }:
     let
       systems = [
         "x86_64-linux"
@@ -31,6 +41,13 @@
       });
 
       devShells = forAllSystems (pkgs: {
+        # Everything needed to build the Android app: `nix develop .#android`.
+        android = import ./nix/android-shell.nix {
+          inherit nixpkgs;
+          inherit (pkgs.stdenv.hostPlatform) system;
+          fenix = fenix.packages.${pkgs.stdenv.hostPlatform.system};
+        };
+
         default = pkgs.mkShell {
           inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.irohmerge ];
           packages = with pkgs; [
