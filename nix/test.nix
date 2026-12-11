@@ -46,7 +46,9 @@ pkgs.testers.runNixOSTest {
 
     with subtest("pair with a code"):
         out = im(a, "pair")
-        code = re.search(r"^  ([A-Z0-9]{5}(?:-[A-Z0-9]{1,5})+)$", out, re.M).group(1)
+        m = re.search(r"^  ([A-Z0-9]{5}(?:-[A-Z0-9]{1,5})+)$", out, re.M)
+        assert m is not None, f"no pairing code in output: {out}"
+        code = m.group(1)
         b.wait_until_succeeds(
             f"sudo -u alice env IROHMERGE_SOCKET=/run/irohmerge/irohmerged.sock irohmerge join {code}",
             timeout=60,

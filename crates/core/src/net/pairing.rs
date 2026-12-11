@@ -13,6 +13,7 @@
 //! The group secret is therefore protected by three independent layers: TLS (hybrid
 //! X25519MLKEM768), the out-of-band token and ML-KEM-768. Tokens are single use and expire.
 
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -62,15 +63,29 @@ impl PairingCode {
             .join("-")
     }
 
-    /// URI form for QR codes.
-    pub fn to_uri(&self) -> String {
-        format!("{URI_PREFIX}{}", self.to_text().replace('-', ""))
+    /// URI form for QR codes. It can also carry the inviter's current addresses, so the
+    /// joiner can connect directly even without any discovery service (e.g. on a LAN
+    /// without internet).
+    pub fn to_uri(&self, addrs: &[SocketAddr], relays: &[String]) -> String {
+        let mut uri = format!("{URI_PREFIX}{}", self.to_text().replace('-', ""));
+        for a in addrs {
+            uri.push_str("&a=");
+            uri.push_str(&a.to_string());
+        }
+        for r in relays {
+            uri.push_str("&r=");
+            uri.push_str(&percent_encode(r));
+        }
+        uri
     }
 
     /// Parse the text or URI form. Whitespace, dashes and case are ignored.
     pub fn parse(s: &str) -> Result<Self> {
+        Ok(Invitation::parse(s)?.code)
+    }
+
+    fn parse_code(s: &str) -> Result<Self> {
         let s = s.trim();
-        let s = s.strip_prefix(URI_PREFIX).unwrap_or(s);
         let cleaned: String = s
             .chars()
             .filter(|c| !c.is_whitespace() && *c != '-')
@@ -89,6 +104,63 @@ impl PairingCode {
         let token = bytes[33..].try_into().expect("token length");
         Ok(PairingCode { inviter, token })
     }
+}
+
+/// A parsed pairing code with the optional addresses from its URI form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invitation {
+    pub code: PairingCode,
+    pub addrs: Vec<SocketAddr>,
+    pub relays: Vec<String>,
+}
+
+impl Invitation {
+    pub fn parse(s: &str) -> Result<Self> {
+        let s = s.trim();
+        let Some(query) = s.strip_prefix(URI_PREFIX) else {
+            return Ok(Invitation { code: PairingCode::parse_code(s)?, addrs: vec![], relays: vec![] });
+        };
+        let mut parts = query.split('&');
+        let code = PairingCode::parse_code(parts.next().unwrap_or_default())?;
+        let (mut addrs, mut relays) = (Vec::new(), Vec::new());
+        for part in parts {
+            // Unknown or malformed extras are ignored: the code alone is enough to pair.
+            match part.split_once('=') {
+                Some(("a", v)) => addrs.extend(v.parse::<SocketAddr>().ok()),
+                Some(("r", v)) => relays.extend(percent_decode(v).filter(|r| r.starts_with("https://") || r.starts_with("http://"))),
+                _ => {}
+            }
+        }
+        Ok(Invitation { code, addrs, relays })
+    }
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~:/".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let mut out = Vec::new();
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            out.push(u8::from_str_radix(s.get(i + 1..i + 3)?, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// An outstanding invitation on the inviter side.
@@ -209,7 +281,16 @@ mod tests {
         let text = code.to_text();
         assert_eq!(PairingCode::parse(&text).unwrap(), code);
         assert_eq!(PairingCode::parse(&text.to_lowercase()).unwrap(), code);
-        assert_eq!(PairingCode::parse(&code.to_uri()).unwrap(), code);
+        assert_eq!(PairingCode::parse(&code.to_uri(&[], &[])).unwrap(), code);
         assert!(PairingCode::parse("AAAA").is_err());
+
+        let addrs: Vec<SocketAddr> = vec!["192.168.1.5:4433".parse().unwrap(), "[fe80::1]:4433".parse().unwrap()];
+        let relays = vec!["https://relay.example.org/?a=b&c".to_owned()];
+        let uri = code.to_uri(&addrs, &relays);
+        let inv = Invitation::parse(&uri).unwrap();
+        assert_eq!(inv, Invitation { code: code.clone(), addrs, relays });
+        // Garbage extras are ignored.
+        let inv = Invitation::parse(&format!("{}&a=nope&r=ftp://x&zz=1", code.to_uri(&[], &[]))).unwrap();
+        assert!(inv.addrs.is_empty() && inv.relays.is_empty());
     }
 }
