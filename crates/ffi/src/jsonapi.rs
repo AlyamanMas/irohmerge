@@ -160,6 +160,7 @@ mod tests {
 
     #[test]
     fn json_api_round_trip() {
+        let _guard = runtime::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         // Keep the test away from the network and fixed ports.
         let mut s = runtime::Settings { device_name: "phone".into(), mdns: false, relay_mode: "disabled".into(), ..Default::default() };

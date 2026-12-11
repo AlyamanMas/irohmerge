@@ -185,13 +185,13 @@ pub static EVENTS: LazyLock<broadcast::Sender<Event>> = LazyLock::new(|| {
     RT.spawn(async {
         let mut started = EVENTS.subscribe();
         loop {
-            let Ok(app) = app() else {
+            // Only keep the subscription, not the app, so a restart can release it.
+            let Some(mut rx) = app().ok().map(|a| a.node.store().subscribe()) else {
                 if started.recv().await.is_err() {
                     return;
                 }
                 continue;
             };
-            let mut rx = app.node.store().subscribe();
             loop {
                 tokio::select! {
                     ev = rx.recv() => match ev {
@@ -260,5 +260,36 @@ mod tests {
         // Unknown/missing fields fall back to defaults.
         let s: Settings = serde_json::from_str(r#"{"device_name":"x"}"#).unwrap();
         assert!(s.calendars && s.dav_enabled);
+    }
+}
+
+/// Tests using the process-wide runtime must not run concurrently.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+
+    /// Applying new settings restarts the node in place (the database must be released
+    /// by the old node before the new one opens it).
+    #[test]
+    fn restart_with_new_settings() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Settings { device_name: "a".into(), mdns: false, relay_mode: "disabled".into(), dav_enabled: false, ..Default::default() };
+        save_settings(dir.path(), &s).unwrap();
+        RT.block_on(start(dir.path().to_owned(), "x")).unwrap();
+        // Something watching for changes, like the UI.
+        let _rx = EVENTS.subscribe();
+        s.notes_folder = Some(dir.path().join("Notes").to_string_lossy().into_owned());
+        save_settings(dir.path(), &s).unwrap();
+        let r = RT.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(20), start(dir.path().to_owned(), "x")).await
+        });
+        assert!(r.is_ok(), "restart hung");
+        r.unwrap().unwrap();
+        assert!(dir.path().join("Notes").is_dir());
+        RT.block_on(stop());
     }
 }
