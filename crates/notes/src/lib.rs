@@ -42,6 +42,27 @@ struct Shadow {
     heads: Vec<[u8; 32]>,
 }
 
+/// On-disk form of a shadow, tagged so the format can evolve.
+#[derive(Serialize, Deserialize)]
+enum Stored {
+    V2(Shadow),
+}
+
+/// Shadows written before versioning (no base version recorded).
+#[derive(Deserialize)]
+struct ShadowV1 {
+    path: String,
+    hash: [u8; 32],
+}
+
+fn decode_shadow(bytes: &[u8]) -> Result<Shadow> {
+    if let Ok(Stored::V2(s)) = postcard::from_bytes::<Stored>(bytes) {
+        return Ok(s);
+    }
+    let old: ShadowV1 = postcard::from_bytes(bytes).context("unreadable notes shadow")?;
+    Ok(Shadow { path: old.path, hash: old.hash, heads: vec![] })
+}
+
 fn heads_of(h: &[ChangeHash]) -> Vec<[u8; 32]> {
     h.iter().map(|c| c.0).collect()
 }
@@ -85,14 +106,14 @@ impl NotesFolder {
     fn shadows(&self) -> Result<HashMap<DocId, Shadow>> {
         let mut out = HashMap::new();
         for (k, v) in self.store.kv_scan(SHADOW, "")? {
-            out.insert(k.parse()?, postcard::from_bytes(&v)?);
+            out.insert(k.parse()?, decode_shadow(&v)?);
         }
         Ok(out)
     }
 
     fn set_shadow(&self, id: &DocId, s: Option<&Shadow>) -> Result<()> {
         match s {
-            Some(s) => self.store.kv_put(SHADOW, &id.to_hex(), &postcard::to_stdvec(s)?),
+            Some(s) => self.store.kv_put(SHADOW, &id.to_hex(), &postcard::to_stdvec(&Stored::V2(s.clone()))?),
             None => self.store.kv_delete(SHADOW, &id.to_hex()),
         }
     }
@@ -367,6 +388,20 @@ mod tests {
 
     fn file(e: &Env, rel: &str) -> Option<String> {
         std::fs::read_to_string(e.folder.abs(rel)).ok()
+    }
+
+    #[test]
+    fn reads_unversioned_shadows() {
+        #[derive(Serialize)]
+        struct Old {
+            path: String,
+            hash: [u8; 32],
+        }
+        let bytes = postcard::to_stdvec(&Old { path: "a.md".into(), hash: [7; 32] }).unwrap();
+        let s = decode_shadow(&bytes).unwrap();
+        assert_eq!((s.path.as_str(), s.hash, s.heads.len()), ("a.md", [7; 32], 0));
+        let s2 = Shadow { path: "b.md".into(), hash: [1; 32], heads: vec![[2; 32]] };
+        assert_eq!(decode_shadow(&postcard::to_stdvec(&Stored::V2(s2.clone())).unwrap()).unwrap(), s2);
     }
 
     #[test]
