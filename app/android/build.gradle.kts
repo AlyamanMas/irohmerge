@@ -23,6 +23,15 @@ subprojects {
     project.evaluationDependsOn(":app")
 }
 
+// Android lint crashes (NoSuchMethodError in its Javadoc parser) while analysing some
+// third-party plugin modules (camera_android_camerax, image_picker_android), which
+// breaks release builds. Skip the release lint check for plugins; :app is still linted.
+subprojects {
+    if (name != "app") {
+        tasks.matching { it.name.startsWith("lintVital") }.configureEach { enabled = false }
+    }
+}
+
 tasks.register<Delete>("clean") {
     delete(rootProject.layout.buildDirectory)
 }
