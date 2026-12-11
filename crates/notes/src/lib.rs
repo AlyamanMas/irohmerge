@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use automerge::ChangeHash;
 use irohmerge_core::model::notes::{Note, Notes, validate_path};
 use irohmerge_core::store::{Origin, Store};
 use irohmerge_core::{Collection, DocId};
@@ -36,6 +37,17 @@ const TMP_SUFFIX: &str = ".irohmerge-tmp";
 struct Shadow {
     path: String,
     hash: [u8; 32],
+    /// The note version the file content corresponds to. Local edits are applied relative
+    /// to it, so they merge with changes that arrived since.
+    heads: Vec<[u8; 32]>,
+}
+
+fn heads_of(h: &[ChangeHash]) -> Vec<[u8; 32]> {
+    h.iter().map(|c| c.0).collect()
+}
+
+fn change_hashes(h: &[[u8; 32]]) -> Vec<ChangeHash> {
+    h.iter().map(|b| ChangeHash(*b)).collect()
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -171,12 +183,14 @@ impl NotesFolder {
                 let shadow = &shadows[id];
                 if shadow.hash != h {
                     debug!(%path, "local edit");
-                    self.notes.set_content(id, content, ORIGIN)?;
+                    self.notes.edit_from(id, &change_hashes(&shadow.heads), content, ORIGIN)?;
                     if self.notes.read(id)?.is_some_and(|n| n.deleted) {
                         // Edited here after being deleted elsewhere: keep it.
                         self.notes.set_deleted(id, false, ORIGIN)?;
                     }
-                    let s = Shadow { path: path.clone(), hash: h };
+                    // The file now reflects the merge base plus this edit, which the
+                    // export below brings up to date.
+                    let s = Shadow { path: path.clone(), hash: h, heads: shadow.heads.clone() };
                     self.set_shadow(id, Some(&s))?;
                     shadows.insert(*id, s);
                     report.imported += 1;
@@ -187,21 +201,22 @@ impl NotesFolder {
                 .iter()
                 .find(|id| !renamed.contains(*id) && shadows[*id].hash == h)
                 .copied();
-            let id = match rename_of {
+            let (id, heads) = match rename_of {
                 Some(id) => {
                     debug!(%path, "local rename");
                     self.notes.set_path(&id, path, ORIGIN)?;
                     renamed.insert(id);
                     report.renamed_locally += 1;
-                    id
+                    (id, shadows[&id].heads.clone())
                 }
                 None => {
                     debug!(%path, "new local note");
                     report.created += 1;
-                    self.notes.create(path, content, ORIGIN)?
+                    let id = self.notes.create(path, content, ORIGIN)?;
+                    (id, heads_of(&self.notes.heads(&id)?))
                 }
             };
-            let s = Shadow { path: path.clone(), hash: h };
+            let s = Shadow { path: path.clone(), hash: h, heads };
             self.set_shadow(&id, Some(&s))?;
             shadows.insert(id, s);
         }
@@ -261,7 +276,7 @@ impl NotesFolder {
                     }
                     std::fs::rename(&from, &to)?;
                     report.moved += 1;
-                    shadow = Some(Shadow { path: path.clone(), hash: s.hash });
+                    shadow = Some(Shadow { path: path.clone(), hash: s.hash, heads: s.heads.clone() });
                 } else {
                     let _ = std::fs::remove_file(&from);
                     shadow = None;
@@ -279,7 +294,7 @@ impl NotesFolder {
                 self.write_file(&path, &note.content)?;
                 report.written += 1;
             }
-            let s = Shadow { path, hash: h };
+            let s = Shadow { path, hash: h, heads: heads_of(&note.heads) };
             if shadow.as_ref() != Some(&s) {
                 self.set_shadow(&note.id, Some(&s))?;
             }
@@ -401,6 +416,21 @@ mod tests {
         e.notes.set_deleted(&id, true, REMOTE).unwrap();
         assert_eq!(e.folder.reconcile().unwrap().removed, 1);
         assert_eq!(file(&e, "sub/y.md"), None);
+        assert_eq!(e.folder.reconcile().unwrap(), Report::default());
+    }
+
+    #[test]
+    fn local_edit_merges_with_remote_edit_that_arrived_first() {
+        let e = env();
+        let id = e.notes.create("list.md", "# Shopping\n- milk\n", REMOTE).unwrap();
+        e.folder.reconcile().unwrap();
+        // A remote edit arrives, and before it is written out, the file is edited locally.
+        e.notes.set_content(&id, "# Shopping list\n- milk\n", REMOTE).unwrap();
+        e.folder.write_file("list.md", "# Shopping\n- milk\n- eggs\n").unwrap();
+        e.folder.reconcile().unwrap();
+        let merged = "# Shopping list\n- milk\n- eggs\n";
+        assert_eq!(e.notes.read(&id).unwrap().unwrap().content, merged);
+        assert_eq!(file(&e, "list.md").as_deref(), Some(merged));
         assert_eq!(e.folder.reconcile().unwrap(), Report::default());
     }
 
