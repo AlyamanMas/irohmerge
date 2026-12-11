@@ -95,6 +95,8 @@ pub struct StatusView {
     pub notes: u32,
     pub contacts: u32,
     pub calendar_items: u32,
+    /// Problems with the notes folder, KeePass file or CalDAV server.
+    pub warnings: Vec<String>,
 }
 
 #[frb(sync)]
@@ -133,6 +135,7 @@ pub fn status() -> Result<StatusView> {
         // The index document of each kind isn't an item.
         contacts: count(Collection::Contacts).saturating_sub(1),
         calendar_items: count(Collection::Calendars).saturating_sub(1),
+        warnings: app.warnings.clone(),
     })
 }
 
