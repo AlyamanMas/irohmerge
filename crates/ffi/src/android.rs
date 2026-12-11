@@ -22,6 +22,8 @@ use crate::runtime::{self, Event, RT};
 /// Changes made by the sync adapters are tagged with this, so they don't trigger another
 /// sync of the same data.
 pub const ORIGIN: Origin = Origin::Local("android");
+/// Name under which the versions the Android providers hold are tracked.
+const CONSUMER: &str = "android";
 
 fn kind(args: &Value) -> Result<DavKind> {
     match args["kind"].as_str() {
@@ -81,20 +83,22 @@ fn dispatch(method: &str, args: Value) -> Result<Value> {
         }
         "davGet" => {
             let app = runtime::app()?;
-            match app.dav.get(kind(&args)?, str_arg(&args, "book")?, str_arg(&args, "href")?)? {
+            match app.dav.get_tracked(CONSUMER, kind(&args)?, str_arg(&args, "book")?, str_arg(&args, "href")?)? {
                 Some((data, etag)) => json!({"data": data, "etag": etag}),
                 None => Value::Null,
             }
         }
         "davPut" => {
             let app = runtime::app()?;
-            let etag = app.dav.put(
+            // Merged relative to the version the phone last downloaded (baseEtag), so
+            // changes made on other devices since then are kept.
+            let etag = app.dav.put_tracked(
+                CONSUMER,
                 kind(&args)?,
                 str_arg(&args, "book")?,
                 str_arg(&args, "href")?,
                 str_arg(&args, "data")?,
-                args["ifMatch"].as_str(),
-                args["ifNoneMatch"].as_bool().unwrap_or(false),
+                args["baseEtag"].as_str(),
                 ORIGIN,
             )?;
             json!({"etag": etag})

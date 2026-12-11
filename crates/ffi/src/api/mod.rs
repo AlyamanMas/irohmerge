@@ -227,9 +227,9 @@ pub fn vault_unlock_with_key(key: Vec<u8>) -> Result<()> {
     runtime::app()?.node.unlock_with_key(key)
 }
 
-pub async fn vault_change_passphrase(old: String, new: String) -> Result<()> {
+pub async fn vault_change_passphrase(old: String, new_passphrase: String) -> Result<()> {
     let app = runtime::app()?;
-    on_rt(async move { app.node.change_passphrase(old.into_bytes().into(), new.into_bytes().into()).await }).await
+    on_rt(async move { app.node.change_passphrase(old.into_bytes().into(), new_passphrase.into_bytes().into()).await }).await
 }
 
 pub async fn set_kdbx_password(password: String) -> Result<()> {
