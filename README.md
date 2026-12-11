@@ -50,6 +50,41 @@ irohmerge unlock                   # after restarts (or `--remember`, see below)
 irohmerge dav
 ```
 
+## Android and Windows app
+
+The Flutter app in `app/` (Material 3, using your wallpaper colours on Android 12+) runs the
+same Rust core in-process:
+
+- **Overview** of this device, connected devices and what is synced.
+- **Devices**: pair by showing a QR code + text code, by scanning a code (Android) or by
+  typing one; see this device's id; remove devices.
+- **Passwords**: set up / unlock / lock the vault ("stay unlocked" keeps the key in the
+  Android Keystore or the Windows credential store), the KeePass file password, and every
+  entry's history, where versions can be deleted.
+- **Settings**: device name, which collections this device syncs, the notes folder and
+  KeePass file, relays (public / your own / none), LAN discovery, the local CalDAV/CardDAV
+  server, and on Android whether contacts and calendars appear in the phone's own apps.
+
+On Android a foreground service keeps sync running in the background and starts at boot.
+Contacts and calendars are synced into the Android contacts/calendar providers by sync
+adapters (using DAVx5's GPLv3 mapping libraries), so any contacts or calendar app shows them.
+Edits made on the phone are merged with changes from other devices property by property.
+The notes folder and KeePass file live in shared storage (`Documents/` by default) so apps
+like Markor, Obsidian and KeePassDX can open them; this needs "all files access".
+
+Building (needs the unfree Android SDK; the shell accepts its license):
+
+```sh
+nix develop .#android
+cd app
+flutter_rust_bridge_codegen generate   # after changing crates/ffi/src/api
+flutter build apk                       # builds the Rust library via cargo-ndk
+```
+
+On Windows, install Rust and Flutter and run `flutter build windows` in `app/`; the build
+compiles `crates/ffi` and bundles `irohmerge_ffi.dll`. On Windows sync runs while the app is
+open.
+
 ## Configuration
 
 `~/.config/irohmerge/config.toml` (or `irohmerged --config <file>`). Everything is optional:
@@ -64,6 +99,8 @@ relay = "default"                      # "default": iroh's public relays (run by
                                        # ["https://relay.example.org"]: self-hosted relays
 mdns = true                            # find devices on the LAN without internet
 n0_discovery = true                    # publish/look up addresses via n0's DNS service
+port = 4919                            # fixed UDP port (default random); open it in the
+                                       # firewall for direct connections without relays
 
 [collections]                          # opt this device out of a collection
 passwords = true
@@ -116,13 +153,17 @@ A self-hosted relay is the `iroh-relay` binary from the iroh project.
 }
 ```
 
-`nix develop` gives a shell with the toolchain.
+`nix develop` gives a shell with the toolchain. `nix flake check` builds the package with
+all tests and runs a NixOS VM test in which two machines without internet pair with the CLI
+and sync notes and calendars.
 
 ## Pairing
 
 `irohmerge pair` shows a one-time code (valid 10 minutes) as text and as a QR code. The
 other device enters or scans it. The code contains the inviting device's id and a random
-token. Devices pair transitively: a device that joins learns about every other device in
+token. The QR code (and the full link `irohmerge pair` prints) also carries the device's
+current addresses, so pairing works even where devices can't discover each other, e.g. on
+a LAN without internet. Devices remember each other's addresses afterwards. Devices pair transitively: a device that joins learns about every other device in
 the group.
 
 `irohmerge status` shows this device's id, in groups like Syncthing's. `irohmerge remove
