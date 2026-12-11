@@ -27,6 +27,8 @@ let
     ];
     buildToolsVersions = [
       "35.0.0"
+      # The Android Gradle Plugin's default; the SDK is read-only, so it must be here.
+      "36.0.0"
       buildToolsVersion
     ];
     includeNDK = true;
@@ -55,6 +57,7 @@ pkgs.mkShell {
     pkgs.jdk17
     pkgs.cargo-ndk
     pkgs.flutter_rust_bridge_codegen
+    pkgs.cargo-expand # used by flutter_rust_bridge_codegen
     android.androidsdk
     pkgs.pkg-config
   ];
