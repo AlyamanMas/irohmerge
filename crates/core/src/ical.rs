@@ -40,12 +40,11 @@ fn unfold(input: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for raw in input.split('\n') {
         let raw = raw.strip_suffix('\r').unwrap_or(raw);
-        if let Some(rest) = raw.strip_prefix([' ', '\t']) {
-            if let Some(last) = lines.last_mut() {
+        if let Some(rest) = raw.strip_prefix([' ', '\t'])
+            && let Some(last) = lines.last_mut() {
                 last.push_str(rest);
                 continue;
             }
-        }
         if !raw.is_empty() {
             lines.push(raw.to_owned());
         }

@@ -383,11 +383,10 @@ impl Dav {
     pub fn items(&self, kind: DavKind, book: &str) -> Result<Vec<ItemMeta>> {
         let mut out = Vec::new();
         for id in self.item_docs(kind)? {
-            if let Some(item) = self.item_meta(kind, &id)? {
-                if item.book == book {
+            if let Some(item) = self.item_meta(kind, &id)?
+                && item.book == book {
                     out.push(item);
                 }
-            }
         }
         out.sort_by(|a, b| a.href.cmp(&b.href));
         Ok(out)
@@ -467,17 +466,15 @@ impl Dav {
         // vCard 3 allows contacts without UID; fall back to the resource name.
         let uid = comp.uid().unwrap_or_else(|| href.to_owned());
         let id = item_doc(kind, book, &uid);
-        if let Some(e) = &existing {
-            if e.id != id {
+        if let Some(e) = &existing
+            && e.id != id {
                 // The client changed the UID of an existing resource: treat as replace.
                 self.delete_item(kind, book, href, None, origin)?;
             }
-        }
-        if let Some(other) = self.item_meta(kind, &id)? {
-            if other.href != href && existing.as_ref().is_none_or(|e| e.id != id) {
+        if let Some(other) = self.item_meta(kind, &id)?
+            && other.href != href && existing.as_ref().is_none_or(|e| e.id != id) {
                 bail!(DavError::UidConflict(other.href));
             }
-        }
         self.store.ensure(kind.collection(), &id, origin, |d| {
             d.put(ROOT, "book", book)?;
             d.put(ROOT, "uid", uid.as_str())?;
@@ -497,11 +494,10 @@ impl Dav {
 
     pub fn delete_item(&self, kind: DavKind, book: &str, href: &str, if_match: Option<&str>, origin: Origin) -> Result<()> {
         let item = self.find(kind, book, href)?.ok_or(DavError::NotFound)?;
-        if let Some(m) = if_match {
-            if item.etag != m.trim_matches('"') {
+        if let Some(m) = if_match
+            && item.etag != m.trim_matches('"') {
                 bail!(DavError::PreconditionFailed);
             }
-        }
         self.store.update(kind.collection(), &item.id, origin, |d| {
             d.put(ROOT, "deleted", true)?;
             Ok(())
