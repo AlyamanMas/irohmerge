@@ -1,0 +1,127 @@
+//! End-to-end tests: real iroh endpoints on localhost, pairing and sync.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use automerge::{ROOT, ReadDoc, transaction::Transactable};
+use irohmerge_core::model::passwords::{self, ItemKind, PlainValue};
+use irohmerge_core::store::Origin;
+use irohmerge_core::{Collection, DocId, Node, NodeConfig};
+
+async fn node(dir: &tempfile::TempDir, name: &str, lookup: &iroh::address_lookup::MemoryLookup) -> Node {
+    let mut cfg = NodeConfig::new(dir.path().join(name), name);
+    cfg.mdns = false;
+    cfg.n0_discovery = false;
+    cfg.test_lookup = Some(lookup.clone());
+    let n = Node::start(cfg).await.unwrap();
+    lookup.add_endpoint_info(n.endpoint().addr());
+    n
+}
+
+async fn eventually<F: FnMut() -> bool>(what: &str, mut f: F) {
+    for _ in 0..200 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+fn note_value(n: &Node, id: &DocId) -> Option<String> {
+    n.store()
+        .read(Collection::Notes, id, |d| {
+            d.get(ROOT, "v").ok().flatten().and_then(|(v, _)| v.as_str().map(str::to_owned))
+        })
+        .ok()
+        .flatten()
+        .flatten()
+}
+
+fn connected(n: &Node) -> usize {
+    n.status().unwrap().peers.iter().filter(|p| p.connected).count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pair_sync_and_remove() {
+    let _ = tracing_subscriber_init();
+    let dir = tempfile::tempdir().unwrap();
+    let lookup = iroh::address_lookup::MemoryLookup::new();
+    let a = node(&dir, "alpha", &lookup).await;
+    let b = node(&dir, "beta", &lookup).await;
+
+    // Data created before pairing must sync too.
+    let early = DocId::random();
+    b.store()
+        .update(Collection::Notes, &early, Origin::Local("test"), |d| Ok(d.put(ROOT, "v", "from beta")?))
+        .unwrap();
+
+    let invite = a.invite();
+    assert_eq!(b.join(&invite.code, false).await.unwrap(), "alpha");
+    // The code is single use.
+    let c = node(&dir, "gamma", &lookup).await;
+    assert!(c.join(&invite.code, false).await.is_err());
+
+    eventually("both connected", || connected(&a) == 1 && connected(&b) == 1).await;
+    eventually("early note synced", || note_value(&a, &early).as_deref() == Some("from beta")).await;
+
+    // Live changes.
+    let id = DocId::random();
+    a.store()
+        .update(Collection::Notes, &id, Origin::Local("test"), |d| Ok(d.put(ROOT, "v", "hello")?))
+        .unwrap();
+    eventually("note synced", || note_value(&b, &id).as_deref() == Some("hello")).await;
+
+    // Passwords only sync while both vaults are unlocked.
+    a.init_vault(b"pass-a".to_vec().into()).await.unwrap();
+    let pid = DocId::random();
+    a.passwords().ensure(&pid, ItemKind::Entry, Origin::Local("test")).unwrap();
+    let fields = BTreeMap::from([(passwords::FIELD_PASSWORD.to_owned(), Some(PlainValue::text("s3cret", true)))]);
+    a.passwords().set_fields(&pid, &fields, Origin::Local("test")).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!b.store().exists(Collection::Passwords, &pid).unwrap() || b.store().list(Collection::Passwords).unwrap().is_empty());
+    b.init_vault(b"pass-b".to_vec().into()).await.unwrap();
+    eventually("password synced and readable", || {
+        b.passwords()
+            .read(&pid)
+            .ok()
+            .flatten()
+            .and_then(|i| i.fields.get(passwords::FIELD_PASSWORD).and_then(|v| v.as_str().map(str::to_owned)))
+            .as_deref()
+            == Some("s3cret")
+    })
+    .await;
+
+    // A device that opts out of a collection stops receiving it.
+    b.set_collection_enabled(Collection::Notes, false).unwrap();
+    let id2 = DocId::random();
+    a.store()
+        .update(Collection::Notes, &id2, Origin::Local("test"), |d| Ok(d.put(ROOT, "v", "x")?))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(note_value(&b, &id2), None);
+    b.set_collection_enabled(Collection::Notes, true).unwrap();
+    eventually("note synced after re-enabling", || note_value(&b, &id2).as_deref() == Some("x")).await;
+
+    // Removing a device stops sync.
+    a.remove_device(&b.device_id()).unwrap();
+    eventually("disconnected", || connected(&a) == 0).await;
+    let id3 = DocId::random();
+    a.store()
+        .update(Collection::Notes, &id3, Origin::Local("test"), |d| Ok(d.put(ROOT, "v", "secret")?))
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(note_value(&b, &id3), None);
+
+    a.shutdown().await;
+    b.shutdown().await;
+    c.shutdown().await;
+}
+
+fn tracing_subscriber_init() -> Option<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok()
+}

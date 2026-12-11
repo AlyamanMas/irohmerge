@@ -12,6 +12,7 @@ tracing.workspace = true
 serde.workspace = true
 postcard.workspace = true
 iroh.workspace = true
+iroh-mdns-address-lookup.workspace = true
 automerge.workspace = true
 redb.workspace = true
 chacha20poly1305.workspace = true
@@ -28,3 +29,4 @@ futures.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,717 @@
+//! A running irohmerge node: the iroh endpoint, sync sessions with paired devices, pairing,
+//! and the local store and vault.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use iroh::endpoint::{Connection, presets};
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use iroh::{Endpoint, RelayMode, RelayUrl};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, watch};
+use tracing::{debug, info, warn};
+
+use crate::crypto::SecretKey32;
+use crate::ids::{Collection, DeviceId, format_device_id};
+use crate::model::group;
+use crate::model::passwords::Passwords;
+use crate::net::pairing::{self, GroupGrant, Invite, PAIR_ALPN, PairingCode};
+use crate::net::sync::{self, PeerInfo, SYNC_ALPN, SyncContext};
+use crate::store::{Origin, Store};
+use crate::vault::Vault;
+
+const NODE_TABLE: &str = "node";
+const GROUP_SECRET: &str = "group-secret";
+const ORIGIN: Origin = Origin::Local("node");
+
+/// How to reach relays.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", tag = "mode", content = "urls")]
+pub enum RelayConfig {
+    /// iroh's public relays (operated by n0).
+    #[default]
+    Default,
+    /// Self-hosted relays.
+    Custom(Vec<String>),
+    /// No relays: only direct connections (LAN, or public addresses).
+    Disabled,
+}
+
+#[derive(Debug, Clone)]
+pub struct NodeConfig {
+    pub data_dir: PathBuf,
+    pub device_name: String,
+    pub relay: RelayConfig,
+    /// Discover peers on the local network with mDNS.
+    pub mdns: bool,
+    /// Use n0's DNS/pkarr service to publish and look up device addresses. Needed to find
+    /// peers outside the LAN.
+    pub n0_discovery: bool,
+    /// User collections this device carries.
+    pub collections: BTreeSet<Collection>,
+    /// For tests: an in-memory address book shared by nodes, replacing all other discovery.
+    pub test_lookup: Option<iroh::address_lookup::MemoryLookup>,
+}
+
+impl NodeConfig {
+    pub fn new(data_dir: impl Into<PathBuf>, device_name: impl Into<String>) -> Self {
+        NodeConfig {
+            data_dir: data_dir.into(),
+            device_name: device_name.into(),
+            relay: RelayConfig::Default,
+            mdns: true,
+            n0_discovery: true,
+            collections: Collection::USER.into_iter().collect(),
+            test_lookup: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VaultStatus {
+    NotSetUp,
+    Locked,
+    Unlocked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerStatus {
+    pub id: String,
+    pub name: String,
+    pub connected: bool,
+    pub removed: bool,
+    /// Collections the peer carries (known while connected).
+    pub collections: Option<BTreeSet<Collection>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Status {
+    pub device_id: String,
+    pub device_name: String,
+    pub vault: VaultStatus,
+    pub collections: BTreeSet<Collection>,
+    pub peers: Vec<PeerStatus>,
+}
+
+/// A pairing invitation as shown to the user.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InviteInfo {
+    pub code: String,
+    pub uri: String,
+    pub expires_in_secs: u64,
+}
+
+struct SessionEntry {
+    id: u64,
+    conn: Connection,
+    /// Whether this connection was dialed by the device with the smaller id. When both
+    /// devices dial each other at once, that connection wins.
+    preferred: bool,
+    info: watch::Receiver<Option<PeerInfo>>,
+}
+
+struct Inner {
+    cfg: NodeConfig,
+    endpoint: Endpoint,
+    store: Arc<Store>,
+    passwords: Arc<Passwords>,
+    enabled: Mutex<BTreeSet<Collection>>,
+    collections_tx: watch::Sender<BTreeSet<Collection>>,
+    group_secret: RwLock<SecretKey32>,
+    sessions: Mutex<HashMap<DeviceId, SessionEntry>>,
+    dialing: Mutex<HashSet<DeviceId>>,
+    backoff: Mutex<HashMap<DeviceId, (Instant, u32)>>,
+    invite: Mutex<Option<Invite>>,
+    kick: Notify,
+    next_session: AtomicU64,
+}
+
+pub struct Node {
+    inner: Arc<Inner>,
+    router: Router,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+fn load_or_create_device_key(dir: &Path) -> Result<iroh::SecretKey> {
+    let path = dir.join("device.key");
+    if let Ok(bytes) = std::fs::read(&path) {
+        let arr: [u8; 32] = bytes
+            .as_slice()
+            .try_into()
+            .with_context(|| format!("{} is corrupt", path.display()))?;
+        return Ok(iroh::SecretKey::from_bytes(&arr));
+    }
+    let key = iroh::SecretKey::generate();
+    write_private(&path, &key.to_bytes())?;
+    Ok(key)
+}
+
+/// Write a file readable only by the current user.
+pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+impl Node {
+    pub async fn start(cfg: NodeConfig) -> Result<Node> {
+        std::fs::create_dir_all(&cfg.data_dir)
+            .with_context(|| format!("creating {}", cfg.data_dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cfg.data_dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let secret_key = load_or_create_device_key(&cfg.data_dir)?;
+        let me = secret_key.public();
+        let store = Store::open(&cfg.data_dir.join("store.redb"), Store::actor_for(&me))?;
+        let vault = Arc::new(Vault::new(store.clone()));
+        let passwords = Arc::new(Passwords::new(store.clone(), vault));
+
+        let group_secret = match store.kv_get(NODE_TABLE, GROUP_SECRET)? {
+            Some(b) => SecretKey32::from_slice(&b).context("corrupt group secret")?,
+            None => {
+                let s = SecretKey32::random();
+                store.kv_put(NODE_TABLE, GROUP_SECRET, s.as_bytes())?;
+                s
+            }
+        };
+        group::add_member(&store, &me, &cfg.device_name, ORIGIN)?;
+
+        let endpoint = build_endpoint(&cfg, secret_key).await?;
+        info!(device = %format_device_id(&me), "node started");
+
+        let enabled: BTreeSet<_> = cfg.collections.iter().copied().filter(|c| *c != Collection::Group).collect();
+        let (collections_tx, _) = watch::channel(BTreeSet::new());
+        let inner = Arc::new(Inner {
+            endpoint: endpoint.clone(),
+            store,
+            passwords,
+            enabled: Mutex::new(enabled),
+            collections_tx,
+            group_secret: RwLock::new(group_secret),
+            sessions: Mutex::new(HashMap::new()),
+            dialing: Mutex::new(HashSet::new()),
+            backoff: Mutex::new(HashMap::new()),
+            invite: Mutex::new(None),
+            kick: Notify::new(),
+            next_session: AtomicU64::new(1),
+            cfg,
+        });
+        inner.refresh_collections();
+
+        let router = Router::builder(endpoint)
+            .accept(SYNC_ALPN, SyncHandler(inner.clone()))
+            .accept(PAIR_ALPN, PairHandler(inner.clone()))
+            .spawn();
+
+        let tasks = vec![
+            tokio::spawn(dial_loop(inner.clone())),
+            tokio::spawn(maintenance_loop(inner.clone())),
+        ];
+        Ok(Node { inner, router, tasks })
+    }
+
+    pub fn device_id(&self) -> DeviceId {
+        self.inner.endpoint.id()
+    }
+
+    pub fn store(&self) -> &Arc<Store> {
+        &self.inner.store
+    }
+
+    pub fn passwords(&self) -> &Arc<Passwords> {
+        &self.inner.passwords
+    }
+
+    pub fn vault(&self) -> &Arc<Vault> {
+        self.inner.passwords.vault()
+    }
+
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.inner.endpoint
+    }
+
+    /// Collections this device currently syncs (changes when the vault locks/unlocks or a
+    /// collection is toggled).
+    pub fn watch_collections(&self) -> watch::Receiver<BTreeSet<Collection>> {
+        self.inner.collections_tx.subscribe()
+    }
+
+    pub fn enabled_collections(&self) -> BTreeSet<Collection> {
+        self.inner.enabled.lock().unwrap().clone()
+    }
+
+    pub fn set_collection_enabled(&self, c: Collection, enabled: bool) -> Result<()> {
+        if c == Collection::Group {
+            bail!("the group collection can't be disabled");
+        }
+        {
+            let mut e = self.inner.enabled.lock().unwrap();
+            if enabled {
+                e.insert(c);
+            } else {
+                e.remove(&c);
+            }
+        }
+        self.inner.refresh_collections();
+        Ok(())
+    }
+
+    // ---- vault ----
+
+    pub fn vault_status(&self) -> Result<VaultStatus> {
+        let v = self.vault();
+        Ok(if !v.is_initialized()? {
+            VaultStatus::NotSetUp
+        } else if v.is_unlocked() {
+            VaultStatus::Unlocked
+        } else {
+            VaultStatus::Locked
+        })
+    }
+
+    /// Set up the password vault. Argon2id is deliberately slow, so this runs on a blocking
+    /// thread.
+    pub async fn init_vault(&self, passphrase: zeroize::Zeroizing<Vec<u8>>) -> Result<()> {
+        let vault = self.vault().clone();
+        tokio::task::spawn_blocking(move || vault.init(&passphrase)).await??;
+        self.inner.refresh_collections();
+        Ok(())
+    }
+
+    pub async fn unlock(&self, passphrase: zeroize::Zeroizing<Vec<u8>>) -> Result<()> {
+        let vault = self.vault().clone();
+        tokio::task::spawn_blocking(move || vault.unlock(&passphrase)).await??;
+        self.inner.refresh_collections();
+        Ok(())
+    }
+
+    pub async fn change_passphrase(&self, old: zeroize::Zeroizing<Vec<u8>>, new: zeroize::Zeroizing<Vec<u8>>) -> Result<()> {
+        let vault = self.vault().clone();
+        tokio::task::spawn_blocking(move || vault.change_passphrase(&old, &new)).await??;
+        Ok(())
+    }
+
+    pub fn unlock_with_key(&self, key: SecretKey32) -> Result<()> {
+        self.vault().unlock_with_key(key)?;
+        self.inner.refresh_collections();
+        Ok(())
+    }
+
+    pub fn lock(&self) {
+        self.vault().lock();
+        self.inner.refresh_collections();
+    }
+
+    // ---- pairing ----
+
+    /// Create a new pairing invitation, replacing any previous one.
+    pub fn invite(&self) -> InviteInfo {
+        let invite = Invite::new(self.device_id());
+        let info = InviteInfo {
+            code: invite.code.to_text(),
+            uri: invite.code.to_uri(),
+            expires_in_secs: pairing::INVITE_TTL.as_secs(),
+        };
+        *self.inner.invite.lock().unwrap() = Some(invite);
+        info
+    }
+
+    pub fn cancel_invite(&self) {
+        *self.inner.invite.lock().unwrap() = None;
+    }
+
+    /// Join the group of the device that showed `code`. Fails if this device already has
+    /// other paired devices, unless `force` is set (it then leaves its current group).
+    pub async fn join(&self, code: &str, force: bool) -> Result<String> {
+        let code = PairingCode::parse(code)?;
+        let me = self.device_id();
+        if code.inviter == me {
+            bail!("that is this device's own pairing code");
+        }
+        let others = group::members(&self.inner.store)?
+            .into_iter()
+            .filter(|m| m.id != me && !m.removed)
+            .count();
+        if others > 0 && !force {
+            bail!(
+                "this device is already paired with {others} other device(s); joining another group would disconnect it from them (use force to do it anyway)"
+            );
+        }
+        let conn = self
+            .inner
+            .endpoint
+            .connect(code.inviter, PAIR_ALPN)
+            .await
+            .context("could not reach the other device")?;
+        let grant = pairing::join(&conn, &code, &self.inner.cfg.device_name).await?;
+        conn.close(0u32.into(), b"paired");
+
+        let secret = SecretKey32(grant.group_secret);
+        self.inner.store.kv_put(NODE_TABLE, GROUP_SECRET, secret.as_bytes())?;
+        *self.inner.group_secret.write().unwrap() = secret;
+        // Sessions with our old group can't continue with the new secret.
+        for (_, s) in self.inner.sessions.lock().unwrap().drain() {
+            s.conn.close(0u32.into(), b"left group");
+        }
+        group::add_member(&self.inner.store, &code.inviter, &grant.inviter_name, ORIGIN)?;
+        for (id, name) in &grant.members {
+            if *id != me {
+                let _ = group::add_member(&self.inner.store, id, name, ORIGIN);
+            }
+        }
+        self.inner.backoff.lock().unwrap().clear();
+        self.inner.kick.notify_one();
+        info!(inviter = %grant.inviter_name, "joined group");
+        Ok(grant.inviter_name.clone())
+    }
+
+    /// Permanently remove a device from the group.
+    pub fn remove_device(&self, id: &DeviceId) -> Result<()> {
+        if *id == self.device_id() {
+            bail!("can't remove this device itself");
+        }
+        group::remove_member(&self.inner.store, id, ORIGIN)?;
+        if let Some(s) = self.inner.sessions.lock().unwrap().remove(id) {
+            s.conn.close(0u32.into(), b"removed");
+        }
+        Ok(())
+    }
+
+    pub fn rename(&self, name: &str) -> Result<()> {
+        group::add_member(&self.inner.store, &self.device_id(), name, ORIGIN)
+    }
+
+    /// Try to connect to all peers now instead of waiting for the next retry.
+    pub fn sync_now(&self) {
+        self.inner.backoff.lock().unwrap().clear();
+        self.inner.kick.notify_one();
+    }
+
+    pub fn status(&self) -> Result<Status> {
+        let me = self.device_id();
+        let sessions = self.inner.sessions.lock().unwrap();
+        let mut peers = Vec::new();
+        for m in group::members(&self.inner.store)? {
+            if m.id == me {
+                continue;
+            }
+            let session = sessions.get(&m.id).filter(|s| s.conn.close_reason().is_none());
+            let info = session.and_then(|s| s.info.borrow().clone());
+            peers.push(PeerStatus {
+                id: format_device_id(&m.id),
+                name: info.as_ref().map(|i| i.name.clone()).unwrap_or(m.name),
+                connected: info.is_some(),
+                removed: m.removed,
+                collections: info.map(|i| i.collections),
+            });
+        }
+        Ok(Status {
+            device_id: format_device_id(&me),
+            device_name: self.inner.cfg.device_name.clone(),
+            vault: self.vault_status()?,
+            collections: self.enabled_collections(),
+            peers,
+        })
+    }
+
+    pub async fn shutdown(self) {
+        for t in &self.tasks {
+            t.abort();
+        }
+        if let Err(e) = self.router.shutdown().await {
+            warn!("router shutdown: {e}");
+        }
+    }
+}
+
+async fn build_endpoint(cfg: &NodeConfig, secret_key: iroh::SecretKey) -> Result<Endpoint> {
+    let mut b = if cfg.test_lookup.is_some() {
+        Endpoint::builder(presets::Minimal)
+    } else if cfg.n0_discovery {
+        Endpoint::builder(presets::N0)
+    } else {
+        Endpoint::builder(presets::Minimal)
+    };
+    b = b.secret_key(secret_key).alpns(vec![SYNC_ALPN.to_vec(), PAIR_ALPN.to_vec()]);
+    if let Some(lookup) = &cfg.test_lookup {
+        b = b.relay_mode(RelayMode::Disabled).address_lookup(lookup.clone());
+    } else {
+        b = match &cfg.relay {
+            RelayConfig::Default => b.relay_mode(RelayMode::Default),
+            RelayConfig::Disabled => b.relay_mode(RelayMode::Disabled),
+            RelayConfig::Custom(urls) => {
+                if urls.is_empty() {
+                    bail!("custom relay mode needs at least one relay URL");
+                }
+                let map = urls
+                    .iter()
+                    .map(|u| u.parse::<RelayUrl>().with_context(|| format!("invalid relay URL {u}")))
+                    .collect::<Result<iroh::RelayMap>>()?;
+                b.relay_mode(RelayMode::Custom(map))
+            }
+        };
+        if cfg.mdns {
+            b = b.address_lookup(iroh_mdns_address_lookup::MdnsAddressLookup::builder().service_name("irohmerge"));
+        }
+    }
+    Ok(b.bind().await?)
+}
+
+impl Inner {
+    fn me(&self) -> DeviceId {
+        self.endpoint.id()
+    }
+
+    fn refresh_collections(&self) {
+        let mut c = self.enabled.lock().unwrap().clone();
+        if !self.passwords.vault().is_unlocked() {
+            c.remove(&Collection::Passwords);
+        }
+        self.collections_tx.send_if_modified(|cur| {
+            if *cur != c {
+                *cur = c;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn sync_context(&self) -> SyncContext {
+        SyncContext {
+            store: self.store.clone(),
+            passwords: self.passwords.clone(),
+            device_name: self.cfg.device_name.clone(),
+            collections: self.collections_tx.subscribe(),
+            group_secret: self.group_secret.read().unwrap().clone(),
+        }
+    }
+
+    /// Register a new connection with `peer`. Returns `None` if an existing connection should
+    /// be kept instead.
+    fn register(&self, peer: DeviceId, conn: &Connection, dialer: bool) -> Option<(u64, watch::Sender<Option<PeerInfo>>)> {
+        let me = self.me();
+        let preferred = if dialer { me < peer } else { peer < me };
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(existing) = sessions.get(&peer) {
+            let alive = existing.conn.close_reason().is_none();
+            if alive && existing.preferred && !preferred {
+                return None;
+            }
+            existing.conn.close(0u32.into(), b"replaced");
+        }
+        let id = self.next_session.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = watch::channel(None);
+        sessions.insert(peer, SessionEntry { id, conn: conn.clone(), preferred, info: rx });
+        Some((id, tx))
+    }
+
+    fn unregister(&self, peer: &DeviceId, id: u64) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions.get(peer).is_some_and(|s| s.id == id) {
+            sessions.remove(peer);
+        }
+    }
+
+    async fn run_session(self: &Arc<Self>, conn: Connection, dialer: bool) -> Result<()> {
+        let peer = conn.remote_id();
+        let Some((id, info)) = self.register(peer, &conn, dialer) else {
+            debug!(peer = %peer.fmt_short(), "keeping existing connection");
+            conn.close(0u32.into(), b"duplicate");
+            return Ok(());
+        };
+        let r = sync::run(self.sync_context(), conn.clone(), dialer, info).await;
+        self.unregister(&peer, id);
+        conn.close(0u32.into(), b"done");
+        r
+    }
+}
+
+#[derive(Debug)]
+struct SyncHandler(Arc<Inner>);
+#[derive(Debug)]
+struct PairHandler(Arc<Inner>);
+
+impl std::fmt::Debug for Inner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NodeInner")
+    }
+}
+
+impl ProtocolHandler for SyncHandler {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let peer = conn.remote_id();
+        let member = group::is_active_member(&self.0.store, &peer).unwrap_or(false);
+        if !member {
+            debug!(peer = %peer.fmt_short(), "rejecting connection from non-member");
+            conn.close(1u32.into(), b"not a member");
+            return Ok(());
+        }
+        if let Err(e) = self.0.run_session(conn, false).await {
+            debug!(peer = %peer.fmt_short(), "sync session ended: {e:#}");
+        }
+        Ok(())
+    }
+}
+
+impl ProtocolHandler for PairHandler {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let inner = &self.0;
+        let peer = conn.remote_id();
+        // Invitations are single use: take it now so concurrent attempts can't reuse it.
+        let invite = inner.invite.lock().unwrap().take();
+        let Some(invite) = invite.filter(|i| i.is_valid()) else {
+            conn.close(1u32.into(), b"no pairing invitation");
+            return Ok(());
+        };
+        let me = inner.me();
+        let result = pairing::serve(&conn, &invite, || {
+            let members = group::members(&inner.store)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| !m.removed && m.id != me && m.id != peer)
+                .map(|m| (m.id, m.name))
+                .collect();
+            GroupGrant {
+                group_secret: *inner.group_secret.read().unwrap().as_bytes(),
+                inviter_name: inner.cfg.device_name.clone(),
+                members,
+            }
+        })
+        .await;
+        match result {
+            Ok(name) => {
+                info!(device = %format_device_id(&peer), %name, "paired new device");
+                if let Err(e) = group::add_member(&inner.store, &peer, &name, ORIGIN) {
+                    warn!("adding paired device: {e:#}");
+                }
+                inner.backoff.lock().unwrap().remove(&peer);
+                inner.kick.notify_one();
+            }
+            Err(e) => {
+                warn!(peer = %peer.fmt_short(), "pairing failed: {e:#}");
+                // Wrong token: the invitation stays consumed, the user creates a new one.
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Keep trying to connect to every paired device we don't have a session with.
+async fn dial_loop(inner: Arc<Inner>) {
+    loop {
+        if let Err(e) = dial_all(&inner) {
+            warn!("dial loop: {e:#}");
+        }
+        tokio::select! {
+            _ = inner.kick.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+        }
+    }
+}
+
+fn dial_all(inner: &Arc<Inner>) -> Result<()> {
+    let me = inner.me();
+    let now = Instant::now();
+    for m in group::members(&inner.store)? {
+        if m.id == me || m.removed {
+            continue;
+        }
+        if inner
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&m.id)
+            .is_some_and(|s| s.conn.close_reason().is_none())
+        {
+            continue;
+        }
+        if inner.backoff.lock().unwrap().get(&m.id).is_some_and(|(next, _)| *next > now) {
+            continue;
+        }
+        if !inner.dialing.lock().unwrap().insert(m.id) {
+            continue;
+        }
+        let inner = inner.clone();
+        tokio::spawn(async move {
+            let peer = m.id;
+            let result = async {
+                let conn = inner.endpoint.connect(peer, SYNC_ALPN).await?;
+                inner.backoff.lock().unwrap().remove(&peer);
+                inner.dialing.lock().unwrap().remove(&peer);
+                inner.run_session(conn, true).await
+            }
+            .await;
+            inner.dialing.lock().unwrap().remove(&peer);
+            if let Err(e) = result {
+                debug!(peer = %peer.fmt_short(), "connection to {} failed: {e:#}", m.name);
+                let mut b = inner.backoff.lock().unwrap();
+                let failures = b.get(&peer).map(|(_, n)| n + 1).unwrap_or(0);
+                let delay = Duration::from_secs(10 * 2u64.pow(failures.min(5))).min(Duration::from_secs(300));
+                b.insert(peer, (Instant::now() + delay, failures));
+            }
+        });
+    }
+    Ok(())
+}
+
+/// React to document changes: preserve conflicting password values, erase keys that are no
+/// longer referenced, and connect to newly added members.
+async fn maintenance_loop(inner: Arc<Inner>) {
+    let mut events = inner.store.subscribe();
+    loop {
+        let ev = match events.recv().await {
+            Ok(ev) => ev,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(_) => return,
+        };
+        match ev.collection {
+            Collection::Passwords if matches!(ev.origin, Origin::Remote(_)) => {
+                if !inner.passwords.vault().is_unlocked() {
+                    continue;
+                }
+                let r = (|| -> Result<()> {
+                    if inner.passwords.has_conflicts(&ev.doc)? {
+                        inner.passwords.preserve_conflicts(&ev.doc, Origin::Local("maintenance"))?;
+                    }
+                    inner.passwords.collect_garbage(&ev.doc)
+                })();
+                if let Err(e) = r {
+                    warn!(doc = %ev.doc, "password maintenance: {e:#}");
+                }
+            }
+            Collection::Group => {
+                // Close sessions with removed members; dial new ones.
+                if let Ok(members) = group::members(&inner.store) {
+                    let mut sessions = inner.sessions.lock().unwrap();
+                    for m in members.iter().filter(|m| m.removed) {
+                        if let Some(s) = sessions.remove(&m.id) {
+                            s.conn.close(0u32.into(), b"removed");
+                        }
+                    }
+                }
+                inner.kick.notify_one();
+            }
+            _ => {}
+        }
+    }
+}
