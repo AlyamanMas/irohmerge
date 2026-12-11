@@ -45,3 +45,8 @@ futures = "0.3"
 # dev builds.
 [profile.dev.package."*"]
 opt-level = 3
+
+# Smaller binaries (the Android app ships the core as a shared library).
+[profile.release]
+strip = true
+lto = "thin"
