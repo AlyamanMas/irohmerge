@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+repository = "https://example.invalid/irohmerge"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+postcard = { version = "1", features = ["use-std"] }
+iroh = "1.7"
+automerge = "0.12"
+redb = "5"
+chacha20poly1305 = "0.11"
+argon2 = "0.6"
+ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
+hkdf = "0.13"
+hmac = "0.13"
+sha2 = "0.11"
+blake3 = "1"
+rand = "0.10"
+zeroize = { version = "1", features = ["derive"] }
+data-encoding = "2"
+keepass = "0.18"
+quick-xml = "0.42"
+notify = "9"
+clap = { version = "4", features = ["derive"] }
+qrcode = "0.15"
+rpassword = "7"
+tempfile = "3"
+directories = "6"
+futures = "0.3"
