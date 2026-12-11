@@ -1,0 +1,23 @@
+[package]
+name = "irohmerge-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Runs an irohmerge node with its adapters; shared by the daemon and the apps"
+
+[dependencies]
+irohmerge-core = { path = "../core" }
+irohmerge-notes = { path = "../notes" }
+irohmerge-kdbx = { path = "../kdbx" }
+irohmerge-dav = { path = "../dav" }
+anyhow.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+data-encoding.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

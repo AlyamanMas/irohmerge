@@ -1785,6 +1785,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "irohmerge-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "data-encoding",
+ "irohmerge-core",
+ "irohmerge-dav",
+ "irohmerge-kdbx",
+ "irohmerge-notes",
+ "rand",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "irohmerge-cli"
 version = "0.1.0"
 dependencies = [
@@ -1849,6 +1868,7 @@ name = "irohmerge-ipc"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "irohmerge-app",
  "irohmerge-core",
  "serde",
  "serde_json",
@@ -1899,14 +1919,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "data-encoding",
  "directories",
+ "irohmerge-app",
  "irohmerge-core",
- "irohmerge-dav",
  "irohmerge-ipc",
- "irohmerge-kdbx",
- "irohmerge-notes",
- "rand",
  "serde",
  "serde_json",
  "tempfile",
@@ -1914,7 +1930,6 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
- "zeroize",
 ]
 
 [[package]]
