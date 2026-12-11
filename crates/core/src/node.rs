@@ -433,7 +433,7 @@ impl Node {
         })
     }
 
-    pub async fn shutdown(self) {
+    pub async fn shutdown(&self) {
         for t in &self.tasks {
             t.abort();
         }
