@@ -113,6 +113,8 @@ pub struct App {
     pub dav: Arc<Dav>,
     kdbx: Option<Arc<KdbxBridge>>,
     dav_info: DavInfo,
+    /// Problems starting adapters, to show to the user.
+    pub warnings: Vec<String>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -170,16 +172,24 @@ impl App {
             }
         }
 
+        // Problems with adapters are reported, not fatal: sync itself keeps working.
+        let mut warnings = Vec::new();
         let mut tasks = Vec::new();
-        if let Some(folder) = &config.notes_folder {
-            if enabled.contains(&Collection::Notes) {
-                let notes = Arc::new(NotesFolder::new(node.store().clone(), folder)?);
-                info!("syncing notes with {}", folder.display());
-                tasks.push(tokio::spawn(async move {
-                    if let Err(e) = notes.run().await {
-                        error!("notes folder: {e:#}");
-                    }
-                }));
+        if let Some(folder) = config.notes_folder.as_ref().filter(|_| enabled.contains(&Collection::Notes)) {
+            match NotesFolder::new(node.store().clone(), folder) {
+                Ok(notes) => {
+                    let notes = Arc::new(notes);
+                    info!("syncing notes with {}", folder.display());
+                    tasks.push(tokio::spawn(async move {
+                        if let Err(e) = notes.run().await {
+                            error!("notes folder: {e:#}");
+                        }
+                    }));
+                }
+                Err(e) => {
+                    error!("notes folder: {e:#}");
+                    warnings.push(format!("Notes folder: {e:#}"));
+                }
             }
         }
 
@@ -214,11 +224,16 @@ impl App {
         let dav = Arc::new(Dav::new(node.store().clone()));
         let dav_wanted = enabled.contains(&Collection::Contacts) || enabled.contains(&Collection::Calendars);
         let dav_info = match &config.dav {
-            Some(dc) if dav_wanted => {
+            Some(dc) if dav_wanted => 'dav: {
                 let password = dav_password(dc, &config.data_dir)?;
-                let listener = tokio::net::TcpListener::bind(dc.listen)
-                    .await
-                    .with_context(|| format!("binding CalDAV/CardDAV server to {}", dc.listen))?;
+                let listener = match tokio::net::TcpListener::bind(dc.listen).await {
+                    Ok(l) => l,
+                    Err(e) => {
+                        error!("CalDAV/CardDAV server: binding {}: {e}", dc.listen);
+                        warnings.push(format!("CalDAV/CardDAV server: can't listen on {}: {e}", dc.listen));
+                        break 'dav DavInfo { enabled: false, url: String::new(), username: String::new(), password: String::new() };
+                    }
+                };
                 if !dc.listen.ip().is_loopback() {
                     warn!("the CalDAV/CardDAV server listens on {}, which is not a loopback address; it uses plain HTTP", dc.listen);
                 }
@@ -234,7 +249,7 @@ impl App {
             _ => DavInfo { enabled: false, url: String::new(), username: String::new(), password: String::new() },
         };
 
-        Ok(App { config, node, dav, kdbx, dav_info, tasks })
+        Ok(App { config, node, dav, kdbx, dav_info, warnings, tasks })
     }
 
     pub async fn shutdown(&self) {
@@ -409,6 +424,24 @@ mod tests {
         assert!(app.is_remembered());
         app.forget().unwrap();
         assert!(!app.is_remembered());
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn adapter_problems_are_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file where the notes folder should be.
+        std::fs::write(dir.path().join("notes"), "").unwrap();
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = AppConfig::new(dir.path().join("data"), "test");
+        cfg.mdns = false;
+        cfg.n0_discovery = false;
+        cfg.relay = RelayConfig::Disabled;
+        cfg.notes_folder = Some(dir.path().join("notes"));
+        cfg.dav = Some(DavConfig { listen: taken.local_addr().unwrap(), username: "u".into(), password_file: None });
+        let app = App::start(cfg).await.unwrap();
+        assert_eq!(app.warnings.len(), 2, "{:?}", app.warnings);
+        assert!(!app.dav_info().enabled);
         app.shutdown().await;
     }
 }
