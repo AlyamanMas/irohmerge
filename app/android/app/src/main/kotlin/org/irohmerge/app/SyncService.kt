@@ -51,7 +51,7 @@ class SyncService : Service() {
         }
         val notification = notification(getString(R.string.sync_starting))
         if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -137,7 +137,12 @@ class SyncService : Service() {
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == Intent.ACTION_BOOT_COMPLETED || intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
-            SyncService.start(context)
+            try {
+                SyncService.start(context)
+            } catch (e: Exception) {
+                // Android may refuse background starts; the app starts it when opened.
+                Log.w("irohmerge", "could not start the sync service", e)
+            }
         }
     }
 }
