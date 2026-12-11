@@ -28,6 +28,11 @@
       packages = forAllSystems (pkgs: rec {
         irohmerge = pkgs.callPackage ./nix/package.nix { };
         default = irohmerge;
+        # Unfree (Android SDK); only for testing the app.
+        android-emulator = import ./nix/android-emulator.nix {
+          inherit nixpkgs;
+          inherit (pkgs.stdenv.hostPlatform) system;
+        };
       });
 
       nixosModules = rec {
