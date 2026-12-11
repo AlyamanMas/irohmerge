@@ -158,7 +158,12 @@ async fn run(cli: Cli) -> Result<()> {
             } else {
                 println!("\nDevices:");
                 for p in s.peers.iter().filter(|p| !p.removed) {
-                    let state = if p.connected { "connected" } else { "offline" };
+                    let state = match (p.connected, p.direct) {
+                        (true, Some(true)) => "connected directly",
+                        (true, Some(false)) => "connected via relay",
+                        (true, None) => "connected",
+                        (false, _) => "offline",
+                    };
                     println!("  {} [{state}]\n    {}", p.name, p.id);
                     if let Some(c) = &p.collections {
                         let c: Vec<String> = c.iter().map(|c| c.to_string()).collect();
@@ -182,6 +187,9 @@ async fn run(cli: Cli) -> Result<()> {
             println!("{}", qr(&inv.uri, light_terminal)?);
             println!("Or enter this code on the other device (`irohmerge join <code>`):\n");
             println!("  {}\n", inv.code);
+            println!("If the devices can't find each other (no internet, no LAN discovery), use the full link,");
+            println!("which also contains this device's addresses:\n");
+            println!("  {}\n", inv.uri);
             println!("The code works once and expires in {} minutes.", inv.expires_in_secs / 60);
             if wait {
                 println!("Waiting for the other device...");

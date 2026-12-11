@@ -46,11 +46,13 @@ pkgs.testers.runNixOSTest {
 
     with subtest("pair with a code"):
         out = im(a, "pair")
-        m = re.search(r"^  ([A-Z0-9]{5}(?:-[A-Z0-9]{1,5})+)$", out, re.M)
-        assert m is not None, f"no pairing code in output: {out}"
-        code = m.group(1)
+        # Without internet the devices can only find each other through mDNS, which may
+        # not work on the test network; the link carries a's addresses, so use that.
+        m = re.search(r"^  (irohmerge:pair\?\S+)$", out, re.M)
+        assert m is not None, f"no pairing link in output: {out}"
+        link = m.group(1)
         b.wait_until_succeeds(
-            f"sudo -u alice env IROHMERGE_SOCKET=/run/irohmerge/irohmerged.sock irohmerge join {code}",
+            f"sudo -u alice env IROHMERGE_SOCKET=/run/irohmerge/irohmerged.sock irohmerge join '{link}'",
             timeout=60,
         )
         for m in (a, b):

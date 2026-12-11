@@ -367,6 +367,10 @@ impl Node {
                 let addr = self.inner.endpoint.addr();
                 // Prefer non-loopback addresses and keep the QR code small.
                 let mut ips: Vec<std::net::SocketAddr> = addr.ip_addrs().copied().filter(|a| !a.ip().is_loopback()).collect();
+                if ips.is_empty() {
+                    // Only loopback (e.g. a sandbox): still useful for devices on this host.
+                    ips = addr.ip_addrs().copied().collect();
+                }
                 ips.truncate(6);
                 let relays: Vec<String> = addr.relay_urls().map(|r| r.to_string()).collect();
                 invite.code.to_uri(&ips, &relays)
