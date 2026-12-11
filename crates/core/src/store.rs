@@ -52,7 +52,25 @@ fn doc_key(c: Collection, id: &DocId) -> String {
 impl Store {
     /// Open (or create) the store at `path`. `actor` must be unique to this device; it is
     /// used as the Automerge actor id for all local changes.
+    ///
+    /// A store that is still open in this process (e.g. while a node restarts and some
+    /// tasks of the old one haven't finished yet) is shared rather than opened twice,
+    /// which the database's file lock wouldn't allow.
     pub fn open(path: &Path, actor: ActorId) -> Result<Arc<Self>> {
+        static OPEN: Mutex<Vec<(std::path::PathBuf, std::sync::Weak<Store>)>> = Mutex::new(Vec::new());
+        let key = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        let mut open = OPEN.lock().unwrap();
+        open.retain(|(_, w)| w.strong_count() > 0);
+        if let Some(existing) = open.iter().find(|(p, _)| *p == key).and_then(|(_, w)| w.upgrade()) {
+            anyhow::ensure!(existing.actor == actor, "{} is already open for another device", path.display());
+            return Ok(existing);
+        }
+        let store = Self::open_new(path, actor)?;
+        open.push((key, Arc::downgrade(&store)));
+        Ok(store)
+    }
+
+    fn open_new(path: &Path, actor: ActorId) -> Result<Arc<Self>> {
         let db = redb::Database::create(path)
             .with_context(|| format!("opening database {}", path.display()))?;
         let tx = db.begin_write()?;
@@ -328,6 +346,19 @@ mod tests {
             .read(Collection::Notes, &id, |d| d.get(ROOT, "x").unwrap().unwrap().0.as_i64())
             .unwrap();
         assert_eq!(v, Some(Some(1)));
+    }
+
+    #[test]
+    fn opening_an_open_store_shares_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = store(&dir, "a.redb", 1);
+        let b = store(&dir, "a.redb", 1);
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Store::open(&dir.path().join("a.redb"), ActorId::from(&[2u8; 16][..])).is_err());
+        drop((a, b));
+        // Closed for real once nothing holds it.
+        let c = store(&dir, "a.redb", 1);
+        assert_eq!(Arc::strong_count(&c), 1);
     }
 
     #[test]
