@@ -281,6 +281,8 @@ class _Unlocked extends StatelessWidget {
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
+        // Stays usable with the keyboard open on small screens.
+        scrollable: true,
         title: const Text('KeePass file password'),
         content: Column(mainAxisSize: MainAxisSize.min, children: [
           const Text('The master password of the KeePass file. It is stored encrypted in the vault on this device.'),
@@ -309,6 +311,8 @@ class _Unlocked extends StatelessWidget {
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
+        // Stays usable with the keyboard open on small screens.
+        scrollable: true,
         title: const Text('Change vault passphrase'),
         content: Column(mainAxisSize: MainAxisSize.min, children: [
           _PassField(controller: old, label: 'Current passphrase'),
@@ -445,6 +449,8 @@ class _HistoryPageState extends State<HistoryPage> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
+        // Stays usable with the keyboard open on small screens.
+        scrollable: true,
         title: Text(all ? 'Delete all history?' : 'Delete ${ids.length} version${ids.length == 1 ? '' : 's'}?'),
         content: const Text(
           'The values are erased on all your devices and can\'t be recovered. The current version stays.',

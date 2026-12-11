@@ -317,6 +317,8 @@ class _PathTile extends StatelessWidget {
         final result = await showDialog<String>(
           context: context,
           builder: (context) => AlertDialog(
+        // Stays usable with the keyboard open on small screens.
+        scrollable: true,
             title: Text(title),
             content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
               Text(hint),
