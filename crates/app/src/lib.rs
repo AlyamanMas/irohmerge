@@ -30,6 +30,7 @@ pub struct AppConfig {
     pub device_name: String,
     pub relay: RelayConfig,
     pub mdns: bool,
+    pub port: Option<u16>,
     pub n0_discovery: bool,
     pub collections: BTreeSet<Collection>,
     pub notes_folder: Option<PathBuf>,
@@ -55,6 +56,7 @@ impl AppConfig {
             device_name: device_name.into(),
             relay: RelayConfig::Default,
             mdns: true,
+            port: None,
             n0_discovery: true,
             collections: Collection::USER.into_iter().collect(),
             notes_folder: None,
@@ -157,6 +159,7 @@ impl App {
         let mut node_cfg = NodeConfig::new(&config.data_dir, &config.device_name);
         node_cfg.relay = config.relay.clone();
         node_cfg.mdns = config.mdns;
+        node_cfg.port = config.port;
         node_cfg.n0_discovery = config.n0_discovery;
         node_cfg.collections = enabled.clone();
         let node = Arc::new(Node::start(node_cfg).await?);

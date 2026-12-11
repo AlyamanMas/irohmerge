@@ -16,6 +16,7 @@ let
         enable = true;
         user = "alice";
         openFirewall = true;
+        port = 4919;
         settings = {
           network = {
             relay = "disabled";

@@ -71,6 +71,9 @@ pub struct NodeConfig {
     pub relay: RelayConfig,
     /// Discover peers on the local network with mDNS.
     pub mdns: bool,
+    /// Fixed UDP port to listen on (random if `None`). Needed for direct connections
+    /// without relays when a firewall drops unsolicited packets: open this port.
+    pub port: Option<u16>,
     /// Use n0's DNS/pkarr service to publish and look up device addresses. Needed to find
     /// peers outside the LAN.
     pub n0_discovery: bool,
@@ -87,6 +90,7 @@ impl NodeConfig {
             device_name: device_name.into(),
             relay: RelayConfig::Default,
             mdns: true,
+            port: None,
             n0_discovery: true,
             collections: Collection::USER.into_iter().collect(),
             test_lookup: None,
@@ -511,6 +515,16 @@ async fn build_endpoint(cfg: &NodeConfig, secret_key: iroh::SecretKey, book: &ir
         .secret_key(secret_key)
         .alpns(vec![SYNC_ALPN.to_vec(), PAIR_ALPN.to_vec()])
         .address_lookup(book.clone());
+    if let Some(port) = cfg.port {
+        b = b
+            .clear_ip_transports()
+            .bind_addr(std::net::SocketAddr::from(([0, 0, 0, 0], port)))?
+            // IPv6 may be unavailable; don't fail without it.
+            .bind_addr_with_opts(
+                std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
+                iroh::endpoint::BindOpts::default().set_is_required(false),
+            )?;
+    }
     if let Some(lookup) = &cfg.test_lookup {
         b = b.relay_mode(RelayMode::Disabled).address_lookup(lookup.clone());
     } else {

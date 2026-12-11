@@ -36,6 +36,8 @@ pub struct Settings {
     pub relay_mode: String,
     pub relay_urls: Vec<String>,
     pub mdns: bool,
+    /// Fixed UDP port, 0 for random.
+    pub port: u16,
     pub passwords: bool,
     pub notes: bool,
     pub contacts: bool,
@@ -54,6 +56,7 @@ impl Default for Settings {
             relay_mode: "default".into(),
             relay_urls: vec![],
             mdns: true,
+            port: 0,
             passwords: true,
             notes: true,
             contacts: true,
@@ -80,6 +83,7 @@ impl Settings {
             _ => RelayConfig::Default,
         };
         c.mdns = self.mdns;
+        c.port = (self.port != 0).then_some(self.port);
         c.collections = [
             (Collection::Passwords, self.passwords),
             (Collection::Notes, self.notes),

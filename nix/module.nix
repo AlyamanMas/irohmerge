@@ -75,13 +75,24 @@ in
       '';
     };
 
+    port = lib.mkOption {
+      type = lib.types.nullOr lib.types.port;
+      default = null;
+      example = 4919;
+      description = ''
+        Fixed UDP port for sync. With relays, a random port works through firewalls. For
+        direct connections without relays (e.g. a LAN without internet), set a port and
+        `openFirewall`.
+      '';
+    };
+
     openFirewall = lib.mkOption {
       type = lib.types.bool;
       default = false;
       description = ''
-        Allow incoming mDNS so devices on the local network find this one without the
-        internet. Connections themselves need no open ports: iroh punches through NATs and
-        stateful firewalls, and falls back to relays.
+        Allow incoming mDNS and, if set, the sync `port`, so devices on the local network
+        can find and reach this one without the internet. With relays, connections need
+        no open ports: iroh punches through NATs and stateful firewalls.
       '';
     };
 
@@ -166,6 +177,7 @@ in
       };
     };
 
-    networking.firewall.allowedUDPPorts = lib.mkIf cfg.openFirewall [ 5353 ];
+    services.irohmerge.settings.network.port = lib.mkIf (cfg.port != null) cfg.port;
+    networking.firewall.allowedUDPPorts = lib.mkIf cfg.openFirewall ([ 5353 ] ++ lib.optional (cfg.port != null) cfg.port);
   };
 }

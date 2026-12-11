@@ -10,6 +10,9 @@
 //!                                        # or a list of self-hosted relay URLs
 //! mdns = true                            # find devices on the local network
 //! n0_discovery = true                    # publish/look up addresses via n0's DNS
+//! port = 4919                            # fixed UDP port (default: random); open it in
+//!                                        # the firewall for direct LAN connections
+//!                                        # without relays
 //!
 //! [collections]                          # what this device syncs (all on by default)
 //! passwords = true
@@ -67,11 +70,12 @@ pub struct Network {
     pub mdns: bool,
     #[serde(default = "yes")]
     pub n0_discovery: bool,
+    pub port: Option<u16>,
 }
 
 impl Default for Network {
     fn default() -> Self {
-        Network { relay: RelayConfig::Default, mdns: true, n0_discovery: true }
+        Network { relay: RelayConfig::Default, mdns: true, n0_discovery: true, port: None }
     }
 }
 
@@ -217,6 +221,7 @@ impl Config {
         let mut c = irohmerge_app::AppConfig::new(self.data_dir()?, self.device_name());
         c.relay = self.network.relay.clone();
         c.mdns = self.network.mdns;
+        c.port = self.network.port;
         c.n0_discovery = self.network.n0_discovery;
         c.collections = self.collections.enabled();
         c.notes_folder = self.notes.folder.as_deref().map(expand);
