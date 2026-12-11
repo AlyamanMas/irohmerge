@@ -1718,9 +1718,20 @@ name = "irohmerge-kdbx"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "automerge",
+ "blake3",
+ "chrono",
+ "data-encoding",
  "irohmerge-core",
  "keepass",
+ "notify",
+ "postcard",
+ "serde",
+ "tempfile",
+ "tokio",
  "tracing",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

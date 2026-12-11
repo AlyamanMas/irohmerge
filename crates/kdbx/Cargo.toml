@@ -1,0 +1,25 @@
+[package]
+name = "irohmerge-kdbx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bridges irohmerge passwords to a KeePass kdbx file"
+
+[dependencies]
+irohmerge-core = { path = "../core" }
+anyhow.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+serde.workspace = true
+postcard.workspace = true
+blake3.workspace = true
+notify.workspace = true
+zeroize.workspace = true
+data-encoding.workspace = true
+automerge.workspace = true
+keepass = { workspace = true, features = ["save_kdbx4"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+uuid = "1"
+
+[dev-dependencies]
+tempfile.workspace = true

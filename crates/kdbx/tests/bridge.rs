@@ -1,0 +1,196 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use irohmerge_core::model::passwords::{self, ItemKind, Passwords, PlainValue};
+use irohmerge_core::store::{Origin, Store};
+use irohmerge_core::vault::Vault;
+use irohmerge_core::{Collection, DocId};
+use irohmerge_kdbx::{KdbxBridge, PASSWORD_SECRET};
+use keepass::config::KdfConfig;
+use keepass::db::{EntryId, GroupId, Value};
+use keepass::{Database, DatabaseKey};
+
+const REMOTE: Origin = Origin::Local("remote-sim");
+
+struct Dev {
+    _dir: tempfile::TempDir,
+    store: Arc<Store>,
+    pw: Arc<Passwords>,
+    bridge: KdbxBridge,
+    path: std::path::PathBuf,
+}
+
+fn dev() -> Dev {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("db"), automerge::ActorId::random()).unwrap();
+    let vault = Arc::new(Vault::new(store.clone()));
+    vault.init(b"vault pass").unwrap();
+    vault.store_secret(PASSWORD_SECRET, b"kdbx pass").unwrap();
+    let pw = Arc::new(Passwords::new(store.clone(), vault));
+    let path = dir.path().join("Passwords.kdbx");
+    let bridge = KdbxBridge::new(pw.clone(), store.clone(), &path, None);
+    Dev { _dir: dir, store, pw, bridge, path }
+}
+
+fn key() -> DatabaseKey {
+    DatabaseKey::new().with_password("kdbx pass")
+}
+
+fn open(path: &std::path::Path) -> Database {
+    Database::open(&mut std::fs::File::open(path).unwrap(), key()).unwrap()
+}
+
+fn save(db: &Database, path: &std::path::Path) {
+    let mut buf = Vec::new();
+    db.save(&mut buf, key()).unwrap();
+    std::fs::write(path, buf).unwrap();
+}
+
+fn cheap_db() -> Database {
+    let mut db = Database::new();
+    if let KdfConfig::Argon2 { version, .. } = db.config.kdf_config.clone() {
+        db.config.kdf_config = KdfConfig::Argon2id { iterations: 1, memory: 1024 * 1024, parallelism: 1, version };
+    }
+    db
+}
+
+/// What KeePassXC does when you edit an entry: snapshot it into history, then change it.
+fn keepassxc_edit(db: &mut Database, id: EntryId, field: &str, value: &str, secs_later: i64) {
+    let mut e = db.entry_mut(id).unwrap();
+    let mut snapshot = (*e).clone();
+    snapshot.history = None;
+    e.history.get_or_insert_with(Default::default).add_entry(snapshot);
+    e.fields.insert(field.into(), Value::protected(value.to_owned()));
+    let t = e.times.last_modification.unwrap() + chrono::Duration::seconds(secs_later);
+    e.times.last_modification = Some(t);
+}
+
+fn field(d: &Dev, id: &DocId, name: &str) -> Option<String> {
+    d.pw.read(id).unwrap().and_then(|i| i.fields.get(name).and_then(|v| v.as_str().map(str::to_owned)))
+}
+
+#[test]
+fn import_edit_export_roundtrip() {
+    let d = dev();
+    // An existing database with a group, an entry and some history.
+    let mut db = cheap_db();
+    let gid = GroupId::new();
+    let eid = EntryId::new();
+    {
+        let mut root = db.root_mut();
+        let mut g = root.add_group_with_id(gid).unwrap();
+        g.name = "Banking".into();
+        let mut e = g.add_entry_with_id(eid).unwrap();
+        e.set_unprotected("Title", "Bank");
+        e.set_unprotected("UserName", "alice");
+        e.set_protected("Password", "v1");
+        e.tags = vec!["money".into()];
+        e.times.last_modification = Some(chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap().naive_utc());
+        e.add_attachment("key.txt", Value::protected(b"attached secret".to_vec()));
+    }
+    keepassxc_edit(&mut db, eid, "Password", "v2", 10);
+    save(&db, &d.path);
+
+    let r = d.bridge.reconcile().unwrap();
+    assert!(r.imported_items >= 3, "{r:?}");
+    let doc = DocId(*eid.uuid().as_bytes());
+    assert_eq!(field(&d, &doc, passwords::FIELD_PASSWORD).as_deref(), Some("v2"));
+    assert_eq!(field(&d, &doc, "_tags").as_deref(), Some("money"));
+    let item = d.pw.read(&doc).unwrap().unwrap();
+    assert_eq!(item.fields["a:key.txt"].data, b"attached secret");
+    assert_eq!(item.parent, Some(DocId(*gid.uuid().as_bytes())));
+    assert_eq!(item.history.len(), 1);
+    assert_eq!(item.history[0].fields[passwords::FIELD_PASSWORD].as_str(), Some("v1"));
+
+    // Nothing changes on a second round: no rewrite loops.
+    assert_eq!(d.bridge.reconcile().unwrap(), Default::default());
+
+    // Edit in "KeePassXC".
+    let mut db = open(&d.path);
+    keepassxc_edit(&mut db, eid, "Password", "v3", 20);
+    save(&db, &d.path);
+    d.bridge.reconcile().unwrap();
+    assert_eq!(field(&d, &doc, passwords::FIELD_PASSWORD).as_deref(), Some("v3"));
+    assert_eq!(d.pw.read(&doc).unwrap().unwrap().history.len(), 2);
+    assert_eq!(d.bridge.reconcile().unwrap(), Default::default());
+
+    // A change arriving from another device lands in the file.
+    let changes = BTreeMap::from([(passwords::FIELD_URL.to_owned(), Some(PlainValue::text("https://bank.example", false)))]);
+    d.pw.set_fields(&doc, &changes, REMOTE).unwrap();
+    assert!(d.bridge.reconcile().unwrap().file_written);
+    let db = open(&d.path);
+    let e = db.entry(eid).unwrap();
+    assert_eq!(e.get_url(), Some("https://bank.example"));
+    assert_eq!(e.get_password(), Some("v3"));
+    assert_eq!(e.history.as_ref().unwrap().get_entries().len(), 2);
+    assert_eq!(e.attachments_named().count(), 1);
+    assert_eq!(d.bridge.reconcile().unwrap(), Default::default());
+
+    // Deleting a history entry in "KeePassXC" shreds it in the CRDT.
+    let mut db = open(&d.path);
+    {
+        let mut e = db.entry_mut(eid).unwrap();
+        let mut h = e.history.take().unwrap();
+        let kept: Vec<_> = h.get_entries().iter().filter(|x| x.get_password() != Some("v1")).cloned().collect();
+        h = Default::default();
+        for x in kept.into_iter().rev() {
+            h.add_entry(x);
+        }
+        e.history = Some(h);
+    }
+    save(&db, &d.path);
+    d.bridge.reconcile().unwrap();
+    let item = d.pw.read(&doc).unwrap().unwrap();
+    assert_eq!(item.history.len(), 1);
+    assert_eq!(item.history[0].fields[passwords::FIELD_PASSWORD].as_str(), Some("v2"));
+    assert_eq!(d.bridge.reconcile().unwrap(), Default::default());
+
+    // Deleting the entry for good.
+    let mut db = open(&d.path);
+    db.entry_mut(eid).unwrap().remove();
+    save(&db, &d.path);
+    assert_eq!(d.bridge.reconcile().unwrap().deleted_items, 1);
+    assert!(d.pw.read(&doc).unwrap().unwrap().deleted);
+    assert_eq!(d.bridge.reconcile().unwrap(), Default::default());
+}
+
+#[test]
+fn creates_file_and_carries_remote_items() {
+    let d = dev();
+    let id = DocId::random();
+    let g = DocId::random();
+    d.pw.ensure(&g, ItemKind::Group, REMOTE).unwrap();
+    d.pw.set_fields(&g, &BTreeMap::from([(passwords::FIELD_NAME.to_owned(), Some(PlainValue::text("Work", false)))]), REMOTE)
+        .unwrap();
+    d.pw.ensure(&id, ItemKind::Entry, REMOTE).unwrap();
+    d.pw.set_fields(
+        &id,
+        &BTreeMap::from([
+            (passwords::FIELD_TITLE.to_owned(), Some(PlainValue::text("Mail", false))),
+            (passwords::FIELD_PASSWORD.to_owned(), Some(PlainValue::text("pw", true))),
+        ]),
+        REMOTE,
+    )
+    .unwrap();
+    d.pw.set_meta(&id, &passwords::MetaUpdate { parent: Some(Some(g)), ..Default::default() }, REMOTE).unwrap();
+    assert!(!d.path.exists());
+    assert!(d.bridge.reconcile().unwrap().file_written);
+    let db = open(&d.path);
+    let e = db.entry(EntryId::from_uuid(uuid::Uuid::from_bytes(id.0))).unwrap();
+    assert_eq!(e.get_title(), Some("Mail"));
+    assert_eq!(e.parent().name, "Work");
+    assert_eq!(d.bridge.reconcile().unwrap(), Default::default());
+
+    // A remote conflict shows up as a history entry in the file.
+    d.pw.set_fields(&id, &BTreeMap::from([(passwords::FIELD_PASSWORD.to_owned(), Some(PlainValue::text("new", true)))]), REMOTE)
+        .unwrap();
+    d.pw.preserve_conflicts(&id, REMOTE).unwrap();
+    d.bridge.reconcile().unwrap();
+    assert_eq!(d.bridge.reconcile().unwrap(), Default::default());
+
+    // Wrong kdbx password: reconcile fails loudly and changes nothing.
+    d.pw.vault().store_secret(PASSWORD_SECRET, b"wrong").unwrap();
+    assert!(d.bridge.reconcile().is_err());
+    assert!(d.store.exists(Collection::Passwords, &id).unwrap());
+    assert!(!d.pw.read(&id).unwrap().unwrap().deleted);
+}
