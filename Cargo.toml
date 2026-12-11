@@ -36,7 +36,7 @@ keepass = "0.18"
 quick-xml = "0.42"
 notify = "9"
 clap = { version = "4", features = ["derive", "env"] }
-qrcode = "0.15"
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
 rpassword = "7"
 tempfile = "3"
 directories = "6"

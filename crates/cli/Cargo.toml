@@ -1,0 +1,20 @@
+[package]
+name = "irohmerge-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command line interface for the irohmerge daemon"
+
+[[bin]]
+name = "irohmerge"
+path = "src/main.rs"
+
+[dependencies]
+irohmerge-core = { path = "../core" }
+irohmerge-ipc = { path = "../ipc" }
+anyhow.workspace = true
+tokio.workspace = true
+clap.workspace = true
+qrcode.workspace = true
+rpassword.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
