@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="account_type" translatable="false">org.irohmerge.account</string>
+    <string name="account_name" translatable="false">irohmerge</string>
+    <string name="app_name" translatable="false">irohmerge</string>
+    <string name="channel_sync">Background sync</string>
+    <string name="sync_starting">Starting sync…</string>
+    <plurals name="connected_devices">
+        <item quantity="one">Connected to %d device</item>
+        <item quantity="other">Connected to %d devices</item>
+    </plurals>
+</resources>

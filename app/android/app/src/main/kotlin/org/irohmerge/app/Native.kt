@@ -1,0 +1,50 @@
+package org.irohmerge.app
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+/**
+ * The Rust core (libirohmerge_ffi.so). The same library also backs the Flutter UI, so both
+ * share one running node.
+ *
+ * There is a single native method taking a method name and JSON arguments and returning
+ * `{"ok": result}` or `{"err": message}`.
+ */
+object Native {
+    init {
+        System.loadLibrary("irohmerge_ffi")
+    }
+
+    @JvmStatic
+    private external fun call(method: String, args: String): String
+
+    class RustException(message: String) : Exception(message)
+
+    /** Calls [method]; returns the result (JSONObject, JSONArray, String, Boolean, null...). */
+    fun invoke(method: String, args: JSONObject = JSONObject()): Any? {
+        val reply = JSONObject(call(method, args.toString()))
+        if (reply.has("err")) throw RustException(reply.getString("err"))
+        return if (reply.isNull("ok")) null else reply.get("ok")
+    }
+
+    fun obj(method: String, args: JSONObject = JSONObject()) = invoke(method, args) as? JSONObject
+    fun array(method: String, args: JSONObject = JSONObject()) = invoke(method, args) as? JSONArray ?: JSONArray()
+
+    /** Must match the Flutter side (`getApplicationSupportDirectory()/irohmerge`). */
+    fun dataDir(context: Context) = File(context.filesDir, "irohmerge").absolutePath
+
+    fun start(context: Context) {
+        invoke("start", JSONObject().put("dataDir", dataDir(context)).put("defaultName", "Android phone"))
+        // Unlock the password vault with a remembered key, if any.
+        VaultKeyStore.load(context)?.let { key ->
+            try {
+                invoke("unlockWithKey", JSONObject().put("key", key))
+            } catch (e: RustException) {
+                // The vault was reset or the passphrase changed; drop the stale key.
+                VaultKeyStore.forget(context)
+            }
+        }
+    }
+}
