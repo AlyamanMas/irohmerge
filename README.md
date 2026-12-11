@@ -19,13 +19,13 @@ irohmerge has no UI for the data itself. It plugs into the apps you already use:
 
 ## Status
 
-| Part                                   | State                                          |
-|----------------------------------------|------------------------------------------------|
-| Rust core, sync, pairing, vault        | working, tested                                |
-| Notes folder, kdbx bridge, CalDAV/CardDAV | working, tested (kdbx also against `keepassxc-cli`) |
-| Linux daemon, CLI, Nix flake, NixOS module | working                                     |
-| Android app (Flutter)                  | in progress                                    |
-| Windows app (Flutter)                  | in progress                                    |
+| Part | State |
+|------|-------|
+| Rust core: sync, pairing, vault, history | working; unit and end-to-end tests |
+| Notes folder, kdbx bridge, CalDAV/CardDAV | working; kdbx also tested against `keepassxc-cli` |
+| Linux daemon, CLI, Nix package, NixOS module | working; two-VM NixOS test |
+| Android app | working; tested in an emulator against the Linux daemon: pairing, notes, contacts and calendars both ways (including concurrent edits), KeePass file and password history |
+| Windows app | builds the same code; not built or tested yet (needs Windows) |
 
 ## Quick start (Linux)
 
@@ -66,6 +66,8 @@ same Rust core in-process:
   server, and on Android whether contacts and calendars appear in the phone's own apps.
 
 On Android a foreground service keeps sync running in the background and starts at boot.
+(It is declared as a "special use" service: Android limits ordinary data-sync services to six
+hours a day, which doesn't work for a sync engine that has to stay reachable.)
 Contacts and calendars are synced into the Android contacts/calendar providers by sync
 adapters (using DAVx5's GPLv3 mapping libraries), so any contacts or calendar app shows them.
 Edits made on the phone are merged with changes from other devices property by property.
@@ -81,9 +83,15 @@ flutter_rust_bridge_codegen generate   # after changing crates/ffi/src/api
 flutter build apk                       # builds the Rust library via cargo-ndk
 ```
 
+To try the app in an emulator: `nix run .#android-emulator`, then
+`adb install app/build/app/outputs/flutter-apk/app-debug.apk`.
+
 On Windows, install Rust and Flutter and run `flutter build windows` in `app/`; the build
 compiles `crates/ffi` and bundles `irohmerge_ffi.dll`. On Windows sync runs while the app is
 open.
+
+QR codes are scanned and drawn with [zxing-cpp](https://github.com/zxing-cpp/zxing-cpp) (via
+`flutter_zxing`), so the app contains no Google ML Kit or other closed-source components.
 
 ## Configuration
 
@@ -221,6 +229,9 @@ kept as a history entry, so a changed password is never silently lost.
   Renaming and editing at once shows up as delete + create.
 - The CalDAV `calendar-query` report only filters by component type (events, tasks);
   clients filter time ranges themselves.
+- Tasks (VTODO) sync, but Android's calendar can't show them (no tasks app integration yet).
+- "All files access", used for the notes folder and KeePass file on Android, is restricted on
+  Google Play; the app is meant for F-Droid or direct installation.
 
 ## Architecture
 
@@ -230,9 +241,12 @@ crates/notes   Markdown folder <-> notes
 crates/kdbx    .kdbx file <-> passwords
 crates/dav     CalDAV/CardDAV server
 crates/ipc     daemon control protocol
+crates/app     runs a node with its adapters (shared by daemon and apps)
 crates/daemon  irohmerged (Linux)
 crates/cli     irohmerge (Linux)
-nix/           package and NixOS module
+crates/ffi     bindings for the apps (flutter_rust_bridge, JNI)
+app/           Flutter app (Android, Windows), Kotlin service and sync adapters
+nix/           package, NixOS module and VM test, Android dev shell and emulator
 ```
 
 Each item (password entry, note, contact, event) is its own Automerge document. Peers
