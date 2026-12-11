@@ -15,15 +15,23 @@
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
+      packages = forAllSystems (pkgs: rec {
+        irohmerge = pkgs.callPackage ./nix/package.nix { };
+        default = irohmerge;
+      });
+
+      nixosModules = rec {
+        irohmerge = import ./nix/module.nix self;
+        default = irohmerge;
+      };
+
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
+          inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.irohmerge ];
           packages = with pkgs; [
-            cargo
-            rustc
             clippy
             rustfmt
             rust-analyzer
-            pkg-config
           ];
           RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
         };
