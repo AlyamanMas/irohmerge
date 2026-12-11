@@ -25,6 +25,11 @@
         default = irohmerge;
       };
 
+      checks = forAllSystems (pkgs: {
+        package = self.packages.${pkgs.stdenv.hostPlatform.system}.irohmerge;
+        nixos = import ./nix/test.nix { inherit self pkgs; };
+      });
+
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.irohmerge ];

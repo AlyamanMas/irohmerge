@@ -1,0 +1,32 @@
+[package]
+name = "irohmerge-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "irohmerge for the Android and Windows apps (Flutter and JNI bindings)"
+
+[lib]
+name = "irohmerge_ffi"
+crate-type = ["cdylib", "staticlib", "lib"]
+
+[dependencies]
+irohmerge-app = { path = "../app" }
+irohmerge-core = { path = "../core" }
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+flutter_rust_bridge = "=2.13.0"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
+tracing-android = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(frb_expand)"] }
