@@ -149,14 +149,22 @@ pub async fn start(data_dir: PathBuf, default_name: &str) -> Result<()> {
     };
     let config = settings.to_config(&data_dir)?;
     let current = APP.lock().unwrap().clone();
+    let mut vault_key = None;
     if let Some(app) = current {
         if app.config == config {
             return Ok(());
         }
+        // Applying settings shouldn't lock the password vault.
+        vault_key = app.node.vault().export_key().ok();
         app.shutdown().await;
         *APP.lock().unwrap() = None;
     }
     let app = Arc::new(App::start(config).await?);
+    if let Some(key) = vault_key {
+        if let Err(e) = app.node.unlock_with_key(key) {
+            tracing::warn!("keeping the vault unlocked across the restart: {e:#}");
+        }
+    }
     *APP.lock().unwrap() = Some(app);
     let _ = EVENTS.send(Event::Started);
     Ok(())
@@ -282,6 +290,7 @@ mod restart_tests {
         RT.block_on(start(dir.path().to_owned(), "x")).unwrap();
         // Something watching for changes, like the UI.
         let _rx = EVENTS.subscribe();
+        app().unwrap().node.vault().init(b"passphrase").unwrap();
         s.notes_folder = Some(dir.path().join("Notes").to_string_lossy().into_owned());
         save_settings(dir.path(), &s).unwrap();
         let r = RT.block_on(async {
@@ -289,6 +298,8 @@ mod restart_tests {
         });
         assert!(r.is_ok(), "restart hung");
         r.unwrap().unwrap();
+        // The vault stays unlocked across a restart.
+        assert!(app().unwrap().node.vault().is_unlocked());
         assert!(dir.path().join("Notes").is_dir());
         RT.block_on(stop());
     }
