@@ -1,0 +1,32 @@
+[package]
+name = "irohmerged"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "irohmerge sync daemon"
+
+[[bin]]
+name = "irohmerged"
+path = "src/main.rs"
+
+[dependencies]
+irohmerge-core = { path = "../core" }
+irohmerge-notes = { path = "../notes" }
+irohmerge-kdbx = { path = "../kdbx" }
+irohmerge-dav = { path = "../dav" }
+irohmerge-ipc = { path = "../ipc" }
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+clap.workspace = true
+directories.workspace = true
+zeroize.workspace = true
+data-encoding.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -35,7 +35,7 @@ data-encoding = "2"
 keepass = "0.18"
 quick-xml = "0.42"
 notify = "9"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 qrcode = "0.15"
 rpassword = "7"
 tempfile = "3"
