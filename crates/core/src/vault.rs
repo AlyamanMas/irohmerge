@@ -37,6 +37,7 @@ use crate::store::Store;
 const META_TABLE: &str = "vault";
 const META_KEY: &str = "params";
 const KEYS_TABLE: &str = "vault-keys";
+const SECRETS_TABLE: &str = "vault-secrets";
 const WRAP_AAD: &[u8] = b"irohmerge v1 vault key";
 
 /// Identifier of a value key.
@@ -190,6 +191,29 @@ impl Vault {
     /// changes without storing plaintext).
     pub fn mac_key(&self, purpose: &str) -> Result<SecretKey32> {
         Ok(self.vault_key()?.derive(&format!("irohmerge v1 vault mac {purpose}")))
+    }
+
+    // ---- device-local secrets (e.g. the kdbx master password) ----
+
+    /// Store a secret on this device, encrypted with the vault key. Never synced.
+    pub fn store_secret(&self, name: &str, secret: &[u8]) -> Result<()> {
+        let vk = self.vault_key()?;
+        let aad = format!("irohmerge v1 secret {name}");
+        self.store
+            .kv_put(SECRETS_TABLE, name, &crypto::seal(&vk, aad.as_bytes(), secret))
+    }
+
+    pub fn load_secret(&self, name: &str) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        let vk = self.vault_key()?;
+        let aad = format!("irohmerge v1 secret {name}");
+        match self.store.kv_get(SECRETS_TABLE, name)? {
+            Some(sealed) => Ok(Some(crypto::open(&vk, aad.as_bytes(), &sealed)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn delete_secret(&self, name: &str) -> Result<()> {
+        self.store.kv_delete(SECRETS_TABLE, name)
     }
 
     // ---- keystore ----
@@ -368,6 +392,16 @@ mod tests {
         v.lock();
         assert!(v.unlock(b"pw").is_err());
         v.unlock(b"new").unwrap();
+    }
+
+    #[test]
+    fn secrets_need_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = test_vault(mkstore(&dir, "a"));
+        v.store_secret("kdbx", b"hunter2").unwrap();
+        assert_eq!(&**v.load_secret("kdbx").unwrap().unwrap(), b"hunter2");
+        v.lock();
+        assert!(v.load_secret("kdbx").is_err());
     }
 
     #[test]
