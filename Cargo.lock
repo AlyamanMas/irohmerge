@@ -2097,6 +2097,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "flutter_rust_bridge",
+ "iroh",
  "irohmerge-app",
  "irohmerge-core",
  "jni 0.22.4",
