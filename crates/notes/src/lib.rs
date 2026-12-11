@@ -1,0 +1,451 @@
+//! Bridges irohmerge notes to a folder of Markdown files, so any editor (Obsidian, a text
+//! editor, ...) can be used.
+//!
+//! Reconciliation is a three-way comparison between the folder, the CRDT and a *shadow*:
+//! the path and content hash of each note as last written to or read from the folder.
+//!
+//! 1. **Import.** Files whose hash differs from their shadow were edited locally, so the
+//!    new content goes into the CRDT as a diff. Unknown files are new notes, unless a note
+//!    with identical content just disappeared from another path, which is a rename. Notes
+//!    whose file disappeared were deleted locally.
+//! 2. **Export.** Every note in the CRDT is written to its path if the file differs.
+//!    Remote renames move the file. Remote deletions remove the file, but only if it wasn't
+//!    edited locally in the meantime.
+//!
+//! Before overwriting a file, its content is checked again, so an edit made while
+//! reconciling is picked up next round instead of being clobbered.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use irohmerge_core::model::notes::{Note, Notes, validate_path};
+use irohmerge_core::store::{Origin, Store};
+use irohmerge_core::{Collection, DocId};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+
+pub const ORIGIN: Origin = Origin::Local("notes-folder");
+const SHADOW: &str = "notes-shadow";
+const TMP_SUFFIX: &str = ".irohmerge-tmp";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct Shadow {
+    path: String,
+    hash: [u8; 32],
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    pub imported: usize,
+    pub created: usize,
+    pub renamed_locally: usize,
+    pub deleted_locally: usize,
+    pub written: usize,
+    pub moved: usize,
+    pub removed: usize,
+}
+
+pub struct NotesFolder {
+    notes: Notes,
+    store: Arc<Store>,
+    root: PathBuf,
+}
+
+fn hash(s: &str) -> [u8; 32] {
+    *blake3::hash(s.as_bytes()).as_bytes()
+}
+
+impl NotesFolder {
+    pub fn new(store: Arc<Store>, root: impl Into<PathBuf>) -> Result<Self> {
+        let root = root.into();
+        std::fs::create_dir_all(&root).with_context(|| format!("creating notes folder {}", root.display()))?;
+        Ok(NotesFolder { notes: Notes::new(store.clone()), store, root })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn shadows(&self) -> Result<HashMap<DocId, Shadow>> {
+        let mut out = HashMap::new();
+        for (k, v) in self.store.kv_scan(SHADOW, "")? {
+            out.insert(k.parse()?, postcard::from_bytes(&v)?);
+        }
+        Ok(out)
+    }
+
+    fn set_shadow(&self, id: &DocId, s: Option<&Shadow>) -> Result<()> {
+        match s {
+            Some(s) => self.store.kv_put(SHADOW, &id.to_hex(), &postcard::to_stdvec(s)?),
+            None => self.store.kv_delete(SHADOW, &id.to_hex()),
+        }
+    }
+
+    fn abs(&self, rel: &str) -> PathBuf {
+        let mut p = self.root.clone();
+        for part in rel.split('/') {
+            p.push(part);
+        }
+        p
+    }
+
+    /// All Markdown files in the folder, by relative path.
+    fn scan(&self) -> Result<BTreeMap<String, String>> {
+        let mut out = BTreeMap::new();
+        let mut stack = vec![(self.root.clone(), String::new())];
+        while let Some((dir, prefix)) = stack.pop() {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(e) => {
+                    warn!("reading {}: {e}", dir.display());
+                    continue;
+                }
+            };
+            for entry in entries {
+                let entry = entry?;
+                let Ok(name) = entry.file_name().into_string() else { continue };
+                if name.starts_with('.') {
+                    continue;
+                }
+                let ft = entry.file_type()?;
+                let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+                if ft.is_dir() {
+                    stack.push((entry.path(), rel));
+                } else if ft.is_file() && validate_path(&rel).is_ok() {
+                    match std::fs::read(entry.path()) {
+                        Ok(bytes) => match String::from_utf8(bytes) {
+                            Ok(s) => {
+                                out.insert(rel, s);
+                            }
+                            Err(_) => warn!("skipping {rel}: not valid UTF-8"),
+                        },
+                        Err(e) => warn!("reading {rel}: {e}"),
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn write_file(&self, rel: &str, content: &str) -> Result<()> {
+        let path = self.abs(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file_name = path.file_name().context("no file name")?.to_string_lossy().into_owned();
+        let tmp = path.with_file_name(format!(".{file_name}{TMP_SUFFIX}"));
+        std::fs::write(&tmp, content)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    /// Whether the file on disk still has the content we last saw (or doesn't exist).
+    fn unchanged_on_disk(&self, rel: &str, expected: Option<&[u8; 32]>) -> bool {
+        match std::fs::read_to_string(self.abs(rel)) {
+            Ok(s) => expected == Some(&hash(&s)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        }
+    }
+
+    pub fn reconcile(&self) -> Result<Report> {
+        let mut report = Report::default();
+        let files = self.scan()?;
+        let mut shadows = self.shadows()?;
+        let by_path: HashMap<String, DocId> = shadows.iter().map(|(id, s)| (s.path.clone(), *id)).collect();
+
+        // ---- import ----
+        let vanished: Vec<DocId> = shadows
+            .iter()
+            .filter(|(_, s)| !files.contains_key(&s.path))
+            .map(|(id, _)| *id)
+            .collect();
+        let mut renamed: HashSet<DocId> = HashSet::new();
+        for (path, content) in &files {
+            let h = hash(content);
+            if let Some(id) = by_path.get(path) {
+                let shadow = &shadows[id];
+                if shadow.hash != h {
+                    debug!(%path, "local edit");
+                    self.notes.set_content(id, content, ORIGIN)?;
+                    if self.notes.read(id)?.is_some_and(|n| n.deleted) {
+                        // Edited here after being deleted elsewhere: keep it.
+                        self.notes.set_deleted(id, false, ORIGIN)?;
+                    }
+                    let s = Shadow { path: path.clone(), hash: h };
+                    self.set_shadow(id, Some(&s))?;
+                    shadows.insert(*id, s);
+                    report.imported += 1;
+                }
+                continue;
+            }
+            let rename_of = vanished
+                .iter()
+                .find(|id| !renamed.contains(*id) && shadows[*id].hash == h)
+                .copied();
+            let id = match rename_of {
+                Some(id) => {
+                    debug!(%path, "local rename");
+                    self.notes.set_path(&id, path, ORIGIN)?;
+                    renamed.insert(id);
+                    report.renamed_locally += 1;
+                    id
+                }
+                None => {
+                    debug!(%path, "new local note");
+                    report.created += 1;
+                    self.notes.create(path, content, ORIGIN)?
+                }
+            };
+            let s = Shadow { path: path.clone(), hash: h };
+            self.set_shadow(&id, Some(&s))?;
+            shadows.insert(id, s);
+        }
+        for id in vanished.iter().filter(|id| !renamed.contains(*id)) {
+            debug!(path = %shadows[id].path, "local deletion");
+            self.notes.set_deleted(id, true, ORIGIN)?;
+            self.set_shadow(id, None)?;
+            shadows.remove(id);
+            report.deleted_locally += 1;
+        }
+
+        // ---- export ----
+        let mut notes = self.notes.all()?;
+        notes.sort_by_key(|n| n.id);
+        let mut taken: HashSet<String> = HashSet::new();
+        let mut live: Vec<(Note, String)> = Vec::new();
+        for note in notes {
+            if note.deleted {
+                if let Some(s) = shadows.remove(&note.id) {
+                    if self.unchanged_on_disk(&s.path, Some(&s.hash)) {
+                        debug!(path = %s.path, "removing note deleted elsewhere");
+                        let _ = std::fs::remove_file(self.abs(&s.path));
+                        report.removed += 1;
+                    }
+                    self.set_shadow(&note.id, None)?;
+                }
+                continue;
+            }
+            if validate_path(&note.path).is_err() {
+                warn!(doc = %note.id, path = ?note.path, "ignoring note with an unsafe path");
+                continue;
+            }
+            // Two notes with the same path (created independently): the one with the
+            // smaller id keeps it, the other gets a distinct file name.
+            let mut path = note.path.clone();
+            if !taken.insert(path.clone()) {
+                let stem = path.trim_end_matches(".md");
+                let short = &note.id.to_hex()[..8];
+                path = format!("{stem} (conflict {short}).md");
+                taken.insert(path.clone());
+            }
+            live.push((note, path));
+        }
+        for (note, path) in live {
+            let h = hash(&note.content);
+            let mut shadow = shadows.get(&note.id).cloned();
+            if let Some(s) = shadow.clone().filter(|s| s.path != path) {
+                // Renamed elsewhere (or a path conflict): move our file.
+                if !self.unchanged_on_disk(&s.path, Some(&s.hash)) {
+                    // Edited locally since the scan: pick it up next round.
+                    continue;
+                }
+                let (from, to) = (self.abs(&s.path), self.abs(&path));
+                if from.exists() && !to.exists() {
+                    if let Some(parent) = to.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::rename(&from, &to)?;
+                    report.moved += 1;
+                    shadow = Some(Shadow { path: path.clone(), hash: s.hash });
+                } else {
+                    let _ = std::fs::remove_file(&from);
+                    shadow = None;
+                }
+            }
+            let on_disk = std::fs::read_to_string(self.abs(&path)).ok();
+            if on_disk.as_deref() != Some(note.content.as_str()) {
+                // Only overwrite a file that is missing or still has the content we last
+                // synced. Anything else is a local edit (or an unrelated new file) that the
+                // next import round handles first.
+                let known = shadow.as_ref().filter(|s| s.path == path).map(|s| s.hash);
+                if on_disk.as_deref().is_some_and(|c| Some(hash(c)) != known) {
+                    continue;
+                }
+                self.write_file(&path, &note.content)?;
+                report.written += 1;
+            }
+            let s = Shadow { path, hash: h };
+            if shadow.as_ref() != Some(&s) {
+                self.set_shadow(&note.id, Some(&s))?;
+            }
+        }
+        if report != Report::default() {
+            info!(?report, "notes folder reconciled");
+        }
+        Ok(report)
+    }
+
+    /// Reconcile on folder changes (debounced), on remote note changes and periodically.
+    pub async fn run(self: Arc<Self>) -> Result<()> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+        let watcher_tx = tx.clone();
+        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if let Ok(ev) = res {
+                // Ignore our own temporary files.
+                if ev.paths.iter().all(|p| p.to_string_lossy().ends_with(TMP_SUFFIX)) {
+                    return;
+                }
+                let _ = watcher_tx.send(());
+            }
+        })?;
+        notify::Watcher::watch(&mut watcher, &self.root, notify::RecursiveMode::Recursive)?;
+        let mut events = self.store.subscribe();
+        let _ = tx.send(());
+        loop {
+            tokio::select! {
+                Some(()) = rx.recv() => {}
+                ev = events.recv() => match ev {
+                    Ok(ev) if ev.collection == Collection::Notes && ev.origin != ORIGIN => {}
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => return Ok(()),
+                },
+                _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+            }
+            // Debounce bursts of events (editors often write several times).
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            while rx.try_recv().is_ok() {}
+            let this = self.clone();
+            match tokio::task::spawn_blocking(move || this.reconcile()).await? {
+                Ok(_) => {}
+                Err(e) => warn!("reconciling notes folder: {e:#}"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use automerge::ActorId;
+
+    struct Env {
+        _dir: tempfile::TempDir,
+        store: Arc<Store>,
+        folder: NotesFolder,
+        notes: Notes,
+    }
+
+    fn env() -> Env {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db"), ActorId::random()).unwrap();
+        let folder = NotesFolder::new(store.clone(), dir.path().join("notes")).unwrap();
+        Env { notes: Notes::new(store.clone()), store, folder, _dir: dir }
+    }
+
+    const REMOTE: Origin = Origin::Local("remote-sim");
+
+    fn file(e: &Env, rel: &str) -> Option<String> {
+        std::fs::read_to_string(e.folder.abs(rel)).ok()
+    }
+
+    #[test]
+    fn local_changes_flow_into_the_crdt() {
+        let e = env();
+        e.folder.write_file("a.md", "hello").unwrap();
+        e.folder.write_file("dir/b.md", "world").unwrap();
+        std::fs::write(e.folder.abs("ignored.txt"), "x").unwrap();
+        let r = e.folder.reconcile().unwrap();
+        assert_eq!(r.created, 2);
+        let all = e.notes.all().unwrap();
+        assert_eq!(all.len(), 2);
+        let a = all.iter().find(|n| n.path == "a.md").unwrap().id;
+
+        e.folder.write_file("a.md", "hello again").unwrap();
+        assert_eq!(e.folder.reconcile().unwrap().imported, 1);
+        assert_eq!(e.notes.read(&a).unwrap().unwrap().content, "hello again");
+
+        std::fs::rename(e.folder.abs("a.md"), e.folder.abs("renamed.md")).unwrap();
+        assert_eq!(e.folder.reconcile().unwrap().renamed_locally, 1);
+        let n = e.notes.read(&a).unwrap().unwrap();
+        assert_eq!((n.path.as_str(), n.deleted), ("renamed.md", false));
+
+        std::fs::remove_file(e.folder.abs("renamed.md")).unwrap();
+        assert_eq!(e.folder.reconcile().unwrap().deleted_locally, 1);
+        assert!(e.notes.read(&a).unwrap().unwrap().deleted);
+        // Stable afterwards.
+        assert_eq!(e.folder.reconcile().unwrap(), Report::default());
+    }
+
+    #[test]
+    fn remote_changes_flow_into_the_folder() {
+        let e = env();
+        let id = e.notes.create("x.md", "remote note", REMOTE).unwrap();
+        assert_eq!(e.folder.reconcile().unwrap().written, 1);
+        assert_eq!(file(&e, "x.md").as_deref(), Some("remote note"));
+
+        e.notes.set_content(&id, "edited remotely", REMOTE).unwrap();
+        e.folder.reconcile().unwrap();
+        assert_eq!(file(&e, "x.md").as_deref(), Some("edited remotely"));
+
+        e.notes.set_path(&id, "sub/y.md", REMOTE).unwrap();
+        assert_eq!(e.folder.reconcile().unwrap().moved, 1);
+        assert_eq!(file(&e, "x.md"), None);
+        assert_eq!(file(&e, "sub/y.md").as_deref(), Some("edited remotely"));
+
+        e.notes.set_deleted(&id, true, REMOTE).unwrap();
+        assert_eq!(e.folder.reconcile().unwrap().removed, 1);
+        assert_eq!(file(&e, "sub/y.md"), None);
+        assert_eq!(e.folder.reconcile().unwrap(), Report::default());
+    }
+
+    #[test]
+    fn local_edit_survives_remote_delete() {
+        let e = env();
+        let id = e.notes.create("x.md", "v1", REMOTE).unwrap();
+        e.folder.reconcile().unwrap();
+        e.notes.set_deleted(&id, true, REMOTE).unwrap();
+        e.folder.write_file("x.md", "v2 local").unwrap();
+        e.folder.reconcile().unwrap();
+        let n = e.notes.read(&id).unwrap().unwrap();
+        assert!(!n.deleted);
+        assert_eq!(n.content, "v2 local");
+        assert_eq!(file(&e, "x.md").as_deref(), Some("v2 local"));
+    }
+
+    #[test]
+    fn same_path_from_two_devices_gets_two_files() {
+        let e = env();
+        e.notes.create("dup.md", "one", REMOTE).unwrap();
+        e.notes.create("dup.md", "two", REMOTE).unwrap();
+        e.folder.reconcile().unwrap();
+        let files = e.folder.scan().unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(files.contains_key("dup.md"));
+        let mut contents: Vec<_> = files.values().cloned().collect();
+        contents.sort();
+        assert_eq!(contents, ["one", "two"]);
+        assert_eq!(e.folder.reconcile().unwrap(), Report::default());
+    }
+
+    #[test]
+    fn unsafe_remote_paths_are_never_written() {
+        let e = env();
+        let id = e.notes.create("ok.md", "x", REMOTE).unwrap();
+        // Bypass validation the way a malicious peer would: write the path directly.
+        e.store
+            .update(Collection::Notes, &id, REMOTE, |d| {
+                use automerge::transaction::Transactable;
+                d.put(automerge::ROOT, "path", "../escape.md")?;
+                Ok(())
+            })
+            .unwrap();
+        e.folder.reconcile().unwrap();
+        assert!(!e.folder.root().parent().unwrap().join("escape.md").exists());
+    }
+}
