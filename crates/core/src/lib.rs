@@ -3,5 +3,6 @@
 pub mod crypto;
 pub mod ids;
 pub mod store;
+pub mod vault;
 
 pub use ids::{Collection, DeviceId, DocId};
