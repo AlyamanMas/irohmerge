@@ -19,7 +19,7 @@ use crate::crypto::SecretKey32;
 use crate::ids::{Collection, DeviceId, format_device_id};
 use crate::model::group;
 use crate::model::passwords::Passwords;
-use crate::net::pairing::{self, GroupGrant, Invite, PAIR_ALPN, PairingCode};
+use crate::net::pairing::{self, GroupGrant, Invite, PAIR_ALPN};
 use crate::net::sync::{self, PeerInfo, SYNC_ALPN, SyncContext};
 use crate::store::{Origin, Store};
 use crate::vault::Vault;
@@ -27,6 +27,29 @@ use crate::vault::Vault;
 const NODE_TABLE: &str = "node";
 const GROUP_SECRET: &str = "group-secret";
 const ORIGIN: Origin = Origin::Local("node");
+const ADDRS_TABLE: &str = "peer-addrs";
+
+/// A device id in the hex form used as key of [`ADDRS_TABLE`].
+struct DocIdHex(DeviceId);
+
+impl std::str::FromStr for DocIdHex {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        let b: [u8; 32] = data_encoding::HEXLOWER
+            .decode(s.as_bytes())?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("bad id"))?;
+        Ok(DocIdHex(DeviceId::from_bytes(&b)?))
+    }
+}
+
+fn addr_from_strings(id: DeviceId, addrs: &[String]) -> iroh::EndpointAddr {
+    iroh::EndpointAddr::new(id).with_addrs(addrs.iter().filter_map(|a| match a.split_once(' ') {
+        Some(("ip", v)) => v.parse().ok().map(iroh::TransportAddr::Ip),
+        Some(("relay", v)) => v.parse().ok().map(iroh::TransportAddr::Relay),
+        _ => None,
+    }))
+}
 
 /// How to reach relays.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +109,8 @@ pub struct PeerStatus {
     pub removed: bool,
     /// Collections the peer carries (known while connected).
     pub collections: Option<BTreeSet<Collection>>,
+    /// Whether the connection is direct (true) or through a relay (false), if connected.
+    pub direct: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +153,9 @@ struct Inner {
     invite: Mutex<Option<Invite>>,
     kick: Notify,
     next_session: AtomicU64,
+    /// Addresses of paired devices learned from pairing and from connections, so they can
+    /// be reached even without any discovery service.
+    book: iroh::address_lookup::MemoryLookup,
 }
 
 pub struct Node {
@@ -195,7 +223,13 @@ impl Node {
         };
         group::add_member(&store, &me, &cfg.device_name, ORIGIN)?;
 
-        let endpoint = build_endpoint(&cfg, secret_key).await?;
+        let book = iroh::address_lookup::MemoryLookup::new();
+        for (key, value) in store.kv_scan(ADDRS_TABLE, "")? {
+            if let (Ok(id), Ok(addrs)) = (key.parse::<DocIdHex>(), postcard::from_bytes::<Vec<String>>(&value)) {
+                book.add_endpoint_info(addr_from_strings(id.0, &addrs));
+            }
+        }
+        let endpoint = build_endpoint(&cfg, secret_key, &book).await?;
         info!(device = %format_device_id(&me), "node started");
 
         let enabled: BTreeSet<_> = cfg.collections.iter().copied().filter(|c| *c != Collection::Group).collect();
@@ -213,6 +247,7 @@ impl Node {
             invite: Mutex::new(None),
             kick: Notify::new(),
             next_session: AtomicU64::new(1),
+            book,
             cfg,
         });
         inner.refresh_collections();
@@ -328,7 +363,14 @@ impl Node {
         let invite = Invite::new(self.device_id());
         let info = InviteInfo {
             code: invite.code.to_text(),
-            uri: invite.code.to_uri(),
+            uri: {
+                let addr = self.inner.endpoint.addr();
+                // Prefer non-loopback addresses and keep the QR code small.
+                let mut ips: Vec<std::net::SocketAddr> = addr.ip_addrs().copied().filter(|a| !a.ip().is_loopback()).collect();
+                ips.truncate(6);
+                let relays: Vec<String> = addr.relay_urls().map(|r| r.to_string()).collect();
+                invite.code.to_uri(&ips, &relays)
+            },
             expires_in_secs: pairing::INVITE_TTL.as_secs(),
         };
         *self.inner.invite.lock().unwrap() = Some(invite);
@@ -342,7 +384,8 @@ impl Node {
     /// Join the group of the device that showed `code`. Fails if this device already has
     /// other paired devices, unless `force` is set (it then leaves its current group).
     pub async fn join(&self, code: &str, force: bool) -> Result<String> {
-        let code = PairingCode::parse(code)?;
+        let invitation = pairing::Invitation::parse(code)?;
+        let code = invitation.code.clone();
         let me = self.device_id();
         if code.inviter == me {
             bail!("that is this device's own pairing code");
@@ -359,10 +402,16 @@ impl Node {
         let conn = self
             .inner
             .endpoint
-            .connect(code.inviter, PAIR_ALPN)
+            .connect(
+                iroh::EndpointAddr::new(code.inviter)
+                    .with_addrs(invitation.addrs.iter().map(|a| iroh::TransportAddr::Ip(*a)))
+                    .with_addrs(invitation.relays.iter().filter_map(|r| r.parse().ok()).map(iroh::TransportAddr::Relay)),
+                PAIR_ALPN,
+            )
             .await
             .context("could not reach the other device")?;
         let grant = pairing::join(&conn, &code, &self.inner.cfg.device_name).await?;
+        self.inner.remember_addrs(&conn);
         conn.close(0u32.into(), b"paired");
 
         let secret = SecretKey32(grant.group_secret);
@@ -419,6 +468,9 @@ impl Node {
             peers.push(PeerStatus {
                 id: format_device_id(&m.id),
                 name: info.as_ref().map(|i| i.name.clone()).unwrap_or(m.name),
+                direct: session
+                    .filter(|_| info.is_some())
+                    .and_then(|s| s.conn.paths().iter().find(|p| p.is_selected()).map(|p| p.is_ip())),
                 connected: info.is_some(),
                 removed: m.removed,
                 collections: info.map(|i| i.collections),
@@ -443,7 +495,7 @@ impl Node {
     }
 }
 
-async fn build_endpoint(cfg: &NodeConfig, secret_key: iroh::SecretKey) -> Result<Endpoint> {
+async fn build_endpoint(cfg: &NodeConfig, secret_key: iroh::SecretKey, book: &iroh::address_lookup::MemoryLookup) -> Result<Endpoint> {
     let mut b = if cfg.test_lookup.is_some() {
         Endpoint::builder(presets::Minimal)
     } else if cfg.n0_discovery {
@@ -451,7 +503,10 @@ async fn build_endpoint(cfg: &NodeConfig, secret_key: iroh::SecretKey) -> Result
     } else {
         Endpoint::builder(presets::Minimal)
     };
-    b = b.secret_key(secret_key).alpns(vec![SYNC_ALPN.to_vec(), PAIR_ALPN.to_vec()]);
+    b = b
+        .secret_key(secret_key)
+        .alpns(vec![SYNC_ALPN.to_vec(), PAIR_ALPN.to_vec()])
+        .address_lookup(book.clone());
     if let Some(lookup) = &cfg.test_lookup {
         b = b.relay_mode(RelayMode::Disabled).address_lookup(lookup.clone());
     } else {
@@ -525,6 +580,30 @@ impl Inner {
         Some((id, tx))
     }
 
+    /// Record the addresses a peer is reachable at, from an established connection.
+    fn remember_addrs(&self, conn: &Connection) {
+        let peer = conn.remote_id();
+        let mut addrs: Vec<iroh::TransportAddr> = conn.paths().iter().map(|p| p.remote_addr().clone()).collect();
+        if let Some(known) = self.book.get_endpoint_info(peer) {
+            addrs.extend(known.into_endpoint_addr().addrs);
+        }
+        let mut strings: Vec<String> = addrs
+            .iter()
+            .filter_map(|a| match a {
+                iroh::TransportAddr::Ip(ip) => Some(format!("ip {ip}")),
+                iroh::TransportAddr::Relay(r) => Some(format!("relay {r}")),
+                _ => None,
+            })
+            .collect();
+        strings.sort();
+        strings.dedup();
+        strings.truncate(16);
+        self.book.add_endpoint_info(addr_from_strings(peer, &strings));
+        if let Ok(bytes) = postcard::to_stdvec(&strings) {
+            let _ = self.store.kv_put(ADDRS_TABLE, &data_encoding::HEXLOWER.encode(peer.as_bytes()), &bytes);
+        }
+    }
+
     fn unregister(&self, peer: &DeviceId, id: u64) {
         let mut sessions = self.sessions.lock().unwrap();
         if sessions.get(peer).is_some_and(|s| s.id == id) {
@@ -539,6 +618,7 @@ impl Inner {
             conn.close(0u32.into(), b"duplicate");
             return Ok(());
         };
+        self.remember_addrs(&conn);
         let r = sync::run(self.sync_context(), conn.clone(), dialer, info).await;
         self.unregister(&peer, id);
         conn.close(0u32.into(), b"done");

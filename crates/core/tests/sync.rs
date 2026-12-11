@@ -125,3 +125,49 @@ fn tracing_subscriber_init() -> Option<()> {
         .try_init()
         .ok()
 }
+
+/// No relays, no discovery at all: pairing must work from the addresses in the QR/URI form
+/// of the code, and the peers must find each other again later (also after a restart).
+#[tokio::test(flavor = "multi_thread")]
+async fn pair_and_reconnect_without_any_discovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let isolated = |name: &str| {
+        let mut cfg = NodeConfig::new(dir.path().join(name), name);
+        cfg.mdns = false;
+        cfg.n0_discovery = false;
+        cfg.relay = irohmerge_core::node::RelayConfig::Disabled;
+        cfg
+    };
+    let a = Node::start(isolated("alpha")).await.unwrap();
+    let b = Node::start(isolated("beta")).await.unwrap();
+    // Wait until the endpoint knows its local addresses.
+    eventually("local addresses", || a.endpoint().addr().ip_addrs().next().is_some()).await;
+
+    let invite = a.invite();
+    // The plain text code carries no addresses, so it can't work here...
+    assert!(b.join(&invite.code, false).await.is_err());
+    // ... but the URI (what the QR code holds) does.
+    let invite = a.invite();
+    b.join(&invite.uri, false).await.unwrap();
+    eventually("connected", || connected(&a) == 1 && connected(&b) == 1).await;
+
+    let id = DocId::random();
+    a.store()
+        .update(Collection::Notes, &id, Origin::Local("test"), |d| Ok(d.put(ROOT, "v", "offline")?))
+        .unwrap();
+    eventually("synced", || note_value(&b, &id).as_deref() == Some("offline")).await;
+
+    // Restart b: it must reconnect from the addresses it remembered.
+    let b_dir = dir.path().join("beta");
+    b.shutdown().await;
+    drop(b);
+    let mut cfg = isolated("beta");
+    cfg.data_dir = b_dir;
+    let b = Node::start(cfg).await.unwrap();
+    eventually("reconnected", || connected(&b) == 1).await;
+    let st = b.status().unwrap();
+    assert_eq!(st.peers[0].direct, Some(true));
+
+    a.shutdown().await;
+    b.shutdown().await;
+}
