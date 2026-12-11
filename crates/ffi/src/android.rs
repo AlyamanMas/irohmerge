@@ -4,7 +4,7 @@
 
 use jni::EnvUnowned;
 use jni::errors::ThrowRuntimeExAndDefault;
-use jni::objects::{JClass, JString};
+use jni::objects::{JClass, JObject, JString};
 use serde_json::{Value, json};
 
 use crate::jsonapi::dispatch;
@@ -30,6 +30,32 @@ pub extern "system" fn Java_org_irohmerge_app_Native_call<'caller>(
                 Err(e) => json!({ "err": format!("{e:#}") }),
             };
             env.new_string(out.to_string())
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `Native.init(context)`: gives iroh access to the JVM and the application context, so it
+/// can read Android's DNS configuration (otherwise it falls back to public resolvers).
+/// Must run before the node starts; repeated calls are ignored.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_irohmerge_app_Native_init<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    context: JObject<'caller>,
+) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<()> {
+            if ONCE.is_completed() {
+                return Ok(());
+            }
+            let vm = env.get_java_vm()?;
+            // Leaked on purpose: both must stay valid for the life of the process.
+            let ctx = env.new_global_ref(&context)?.into_raw();
+            ONCE.call_once(|| unsafe {
+                iroh::dns::install_android_jni_context(vm.get_raw().cast(), ctx.cast());
+            });
+            Ok(())
         })
         .resolve::<ThrowRuntimeExAndDefault>()
 }

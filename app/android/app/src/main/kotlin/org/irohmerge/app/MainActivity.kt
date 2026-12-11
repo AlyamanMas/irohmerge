@@ -18,6 +18,8 @@ class MainActivity : FlutterActivity() {
     private var pendingPermission: ((Boolean) -> Unit)? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        // Before the Dart side can start the node.
+        Native.attach(this)
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "org.irohmerge/platform").setMethodCallHandler { call, result ->
             when (call.method) {

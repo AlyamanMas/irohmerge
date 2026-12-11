@@ -20,6 +20,12 @@ object Native {
     @JvmStatic
     private external fun call(method: String, args: String): String
 
+    /** Lets the Rust core use JNI (e.g. to read the DNS configuration). Idempotent. */
+    @JvmStatic
+    private external fun init(context: Context)
+
+    fun attach(context: Context) = init(context.applicationContext)
+
     class RustException(message: String) : Exception(message)
 
     /** Calls [method]; returns the result (JSONObject, JSONArray, String, Boolean, null...). */
@@ -36,6 +42,7 @@ object Native {
     fun dataDir(context: Context) = File(context.filesDir, "irohmerge").absolutePath
 
     fun start(context: Context) {
+        attach(context)
         invoke("start", JSONObject().put("dataDir", dataDir(context)).put("defaultName", "Android phone"))
         // Unlock the password vault with a remembered key, if any.
         VaultKeyStore.load(context)?.let { key ->
