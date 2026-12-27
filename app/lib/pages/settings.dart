@@ -5,7 +5,6 @@ import 'package:flutter/services.dart';
 import '../main.dart';
 import '../platform.dart';
 import '../src/rust/api.dart' as rust;
-import '../src/rust/runtime.dart' as rust;
 import '../state.dart';
 
 void _snack(BuildContext context, String text) =>
@@ -22,6 +21,11 @@ class SettingsPage extends StatefulWidget {
 class _SettingsPageState extends State<SettingsPage> {
   rust.Settings? _saved;
   late _Draft _d;
+  bool _editable = true;
+  String _location = '';
+  int _version = -1;
+  // Rebuilds text fields with initial values after reloading.
+  Key _formKey = UniqueKey();
   bool _busy = false;
   bool _filesAccess = true;
   bool _battery = true;
@@ -30,11 +34,26 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (_saved == null) {
-      _saved = AppScope.of(context).settings;
-      _d = _Draft.of(_saved!);
+    final state = AppScope.of(context);
+    // Load, and reload when settings were applied elsewhere (unless editing).
+    if (_saved == null || (_version != state.settingsVersion && !_dirty)) {
+      _load(state);
       _refreshPlatform();
     }
+  }
+
+  void _load(AppState state) {
+    try {
+      final page = state.settingsPage;
+      _saved = page.settings;
+      _editable = page.editable;
+      _location = page.location;
+    } catch (e) {
+      _saved ??= state.settingsPage.settings;
+    }
+    _version = state.settingsVersion;
+    _d = _Draft.of(_saved!);
+    _formKey = UniqueKey();
   }
 
   Future<void> _refreshPlatform() async {
@@ -67,15 +86,21 @@ class _SettingsPageState extends State<SettingsPage> {
         a.kdbxPath != b.kdbxPath ||
         a.kdbxKeyfile != b.kdbxKeyfile ||
         a.davEnabled != b.davEnabled ||
-        a.davPort != b.davPort;
+        a.davPort != b.davPort ||
+        a.receiveFiles != b.receiveFiles ||
+        a.filesFolder != b.filesFolder ||
+        !listEquals(a.exposed, b.exposed) ||
+        !listEquals(a.forwards, b.forwards);
   }
 
   Future<void> _apply() async {
     setState(() => _busy = true);
     final s = _d.toSettings();
     try {
-      await AppScope.of(context).applySettings(s);
+      final state = AppScope.of(context);
+      await state.applySettings(s);
       _saved = s;
+      _version = state.settingsVersion;
       if (mounted) _snack(context, 'Settings applied.');
     } catch (e) {
       if (mounted) _snack(context, errorText(e));
@@ -93,7 +118,7 @@ class _SettingsPageState extends State<SettingsPage> {
         );
 
     return Scaffold(
-      floatingActionButton: _dirty
+      floatingActionButton: _dirty && _editable
           ? FloatingActionButton.extended(
               onPressed: _busy ? null : _apply,
               icon: _busy
@@ -102,9 +127,22 @@ class _SettingsPageState extends State<SettingsPage> {
               label: const Text('Apply'),
             )
           : null,
-      body: CustomScrollView(slivers: [
+      body: CustomScrollView(key: _formKey, slivers: [
         const SliverAppBar.large(title: Text('Settings')),
         SliverList.list(children: [
+          if (Glue.usesDaemon)
+            Card(
+              margin: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+              color: _editable ? null : theme.colorScheme.secondaryContainer,
+              child: ListTile(
+                leading: Icon(_editable ? Icons.description_outlined : Icons.lock_outline),
+                title: Text(_editable ? 'Settings of the irohmerge daemon' : 'Managed outside this app'),
+                subtitle: Text(_editable
+                    ? 'Saved in $_location'
+                    : 'These settings come from $_location and can\'t be changed here '
+                        '(e.g. the NixOS module generates them).'),
+              ),
+            ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
             child: TextFormField(
@@ -227,6 +265,68 @@ class _SettingsPageState extends State<SettingsPage> {
                 onPressed: () => Clipboard.setData(ClipboardData(text: status.davPassword)),
               ),
             ),
+          header('Files'),
+          SwitchListTile(
+            secondary: const Icon(Icons.download),
+            title: const Text('Receive files'),
+            subtitle: const Text('Files sent from your other devices are saved without asking.'),
+            value: _d.receiveFiles,
+            onChanged: (v) => setState(() => _d.receiveFiles = v),
+          ),
+          if (_d.receiveFiles)
+            _PathTile(
+              icon: Icons.folder,
+              title: 'Folder for received files',
+              value: _d.filesFolder,
+              hint: status?.filesDir != null && _d.filesFolder.isEmpty
+                  ? 'Default: ${status!.filesDir}'
+                  : 'Default: the downloads folder.',
+              onChanged: (v) => setState(() => _d.filesFolder = v),
+            ),
+          header('Port forwarding'),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Text(
+              'Services other devices may reach through a forwarded port. Nothing else on this device '
+              'or its network is reachable.',
+              style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+            ),
+          ),
+          for (final (i, e) in _d.exposed.indexed)
+            ListTile(
+              leading: const Icon(Icons.lan_outlined),
+              title: Text(e.name),
+              subtitle: Text(e.target),
+              trailing: IconButton(
+                tooltip: 'Stop exposing',
+                icon: const Icon(Icons.delete_outline),
+                onPressed: () => setState(() => _d.exposed.removeAt(i)),
+              ),
+            ),
+          ListTile(
+            leading: const Icon(Icons.add),
+            title: const Text('Expose a service'),
+            onTap: () async {
+              final e = await showDialog<rust.ExposedService>(context: context, builder: (_) => const _ExposeDialog());
+              if (e != null) setState(() => _d.exposed.add(e));
+            },
+          ),
+          if (_d.forwards.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+              child: Text('Ports forwarded to other devices', style: theme.textTheme.titleSmall),
+            ),
+          for (final (i, f) in _d.forwards.indexed)
+            ListTile(
+              leading: const Icon(Icons.swap_horiz),
+              title: Text('${f.listen} → ${f.service}'),
+              subtitle: Text('on ${_deviceName(status, f.device)}'),
+              trailing: IconButton(
+                tooltip: 'Stop forwarding',
+                icon: const Icon(Icons.delete_outline),
+                onPressed: () => setState(() => _d.forwards.removeAt(i)),
+              ),
+            ),
           header('Network'),
           RadioGroup<String>(
             groupValue: _d.relayMode,
@@ -284,6 +384,80 @@ class _SettingsPageState extends State<SettingsPage> {
           const SizedBox(height: 96),
         ]),
       ]),
+    );
+  }
+}
+
+String _deviceName(rust.StatusView? status, String device) {
+  for (final p in status?.peers ?? <rust.PeerView>[]) {
+    if (p.id == device || p.name.toLowerCase() == device.toLowerCase()) return p.name;
+  }
+  return device;
+}
+
+class _ExposeDialog extends StatefulWidget {
+  const _ExposeDialog();
+
+  @override
+  State<_ExposeDialog> createState() => _ExposeDialogState();
+}
+
+class _ExposeDialogState extends State<_ExposeDialog> {
+  final _name = TextEditingController();
+  final _target = TextEditingController(text: '127.0.0.1:');
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _target.dispose();
+    super.dispose();
+  }
+
+  bool get _valid {
+    final name = _name.text.trim();
+    final t = _target.text.trim();
+    final i = t.lastIndexOf(':');
+    final port = i > 0 ? int.tryParse(t.substring(i + 1)) : null;
+    return RegExp(r'^[A-Za-z0-9._-]+$').hasMatch(name) && port != null && port > 0 && port < 65536;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      scrollable: true,
+      title: const Text('Expose a service'),
+      content: Column(mainAxisSize: MainAxisSize.min, children: [
+        TextField(
+          controller: _name,
+          decoration: const InputDecoration(
+            border: OutlineInputBorder(),
+            labelText: 'Name',
+            hintText: 'ssh',
+            helperText: 'Other devices ask for the service by this name.',
+          ),
+          onChanged: (_) => setState(() {}),
+        ),
+        const SizedBox(height: 16),
+        TextField(
+          controller: _target,
+          decoration: const InputDecoration(
+            border: OutlineInputBorder(),
+            labelText: 'Address',
+            helperText: 'host:port, e.g. 127.0.0.1:22',
+          ),
+          keyboardType: TextInputType.url,
+          onChanged: (_) => setState(() {}),
+        ),
+      ]),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+        TextButton(
+          onPressed: _valid
+              ? () => Navigator.pop(context, rust.ExposedService(name: _name.text.trim(), target: _target.text.trim()))
+              : null,
+          child: const Text('Add'),
+        ),
+      ],
     );
   }
 }
@@ -354,11 +528,17 @@ class _Draft {
         kdbxKeyfile = s.kdbxKeyfile ?? '',
         davEnabled = s.davEnabled,
         davPort = s.davPort,
-        port = s.port;
+        port = s.port,
+        receiveFiles = s.receiveFiles,
+        filesFolder = s.filesFolder ?? '',
+        exposed = [...s.exposed],
+        forwards = [...s.forwards];
 
-  String deviceName, relayMode, relayUrls, notesFolder, kdbxPath, kdbxKeyfile;
-  bool mdns, passwords, notes, contacts, calendars, davEnabled;
+  String deviceName, relayMode, relayUrls, notesFolder, kdbxPath, kdbxKeyfile, filesFolder;
+  bool mdns, passwords, notes, contacts, calendars, davEnabled, receiveFiles;
   int davPort, port;
+  List<rust.ExposedService> exposed;
+  List<rust.ForwardConfig> forwards;
 
   String? _opt(String s) => s.trim().isEmpty ? null : s.trim();
 
@@ -377,5 +557,9 @@ class _Draft {
         davEnabled: davEnabled,
         davPort: davPort,
         port: port,
+        receiveFiles: receiveFiles,
+        filesFolder: _opt(filesFolder),
+        exposed: [...exposed],
+        forwards: [...forwards],
       );
 }

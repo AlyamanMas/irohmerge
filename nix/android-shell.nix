@@ -1,5 +1,5 @@
-# Development shell for the Flutter app (Android): Flutter, the Android SDK/NDK, a JDK and
-# a Rust toolchain with the Android targets.
+# Development shell for the Flutter app: Flutter, the Android SDK/NDK, a JDK, a Rust
+# toolchain with the Android targets, and the libraries for the Linux desktop build.
 {
   nixpkgs,
   system,
@@ -60,6 +60,8 @@ pkgs.mkShell {
     pkgs.cargo-expand # used by flutter_rust_bridge_codegen
     android.androidsdk
     pkgs.pkg-config
+    # Linux desktop build (`flutter build linux`): plugin dependencies.
+    pkgs.libsecret
   ];
 
   ANDROID_HOME = sdk;

@@ -5,6 +5,8 @@ import 'pages/devices.dart';
 import 'pages/home.dart';
 import 'pages/passwords.dart';
 import 'pages/settings.dart';
+import 'pages/transfers.dart';
+import 'platform.dart';
 import 'src/rust/frb_generated.dart';
 import 'state.dart';
 
@@ -50,6 +52,11 @@ class IrohmergeApp extends StatelessWidget {
   }
 }
 
+/// Indices of the main pages.
+abstract final class Pages {
+  static const overview = 0, devices = 1, transfers = 2, passwords = 3, settings = 4;
+}
+
 class Shell extends StatefulWidget {
   const Shell({super.key});
 
@@ -63,6 +70,7 @@ class _ShellState extends State<Shell> {
   static const _destinations = [
     (icon: Icons.sync_outlined, selected: Icons.sync, label: 'Overview'),
     (icon: Icons.devices_outlined, selected: Icons.devices, label: 'Devices'),
+    (icon: Icons.swap_vert_outlined, selected: Icons.swap_vert, label: 'Transfers'),
     (icon: Icons.key_outlined, selected: Icons.key, label: 'Passwords'),
     (icon: Icons.settings_outlined, selected: Icons.settings, label: 'Settings'),
   ];
@@ -73,6 +81,7 @@ class _ShellState extends State<Shell> {
     final pages = [
       HomePage(onNavigate: (i) => setState(() => _index = i)),
       const DevicesPage(),
+      const TransfersPage(),
       const PasswordsPage(),
       const SettingsPage(),
     ];
@@ -128,7 +137,8 @@ class _StartError extends StatelessWidget {
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           Icon(Icons.error_outline, size: 48, color: Theme.of(context).colorScheme.error),
           const SizedBox(height: 16),
-          Text('irohmerge could not start', style: Theme.of(context).textTheme.titleLarge),
+          Text(Glue.usesDaemon ? 'Not connected to irohmerged' : 'irohmerge could not start',
+              style: Theme.of(context).textTheme.titleLarge),
           const SizedBox(height: 8),
           Text(message, textAlign: TextAlign.center),
           const SizedBox(height: 16),

@@ -5,9 +5,11 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_zxing/scanner.dart';
 
+import '../format.dart';
 import '../main.dart';
 import '../src/rust/api.dart' as rust;
 import '../state.dart';
+import 'transfers.dart';
 
 class DevicesPage extends StatelessWidget {
   const DevicesPage({super.key});
@@ -57,15 +59,17 @@ class DevicesPage extends StatelessWidget {
             ),
           for (final p in s.peers)
             ListTile(
-              leading: Icon(p.connected ? Icons.link : Icons.link_off,
-                  color: p.connected ? Theme.of(context).colorScheme.primary : null),
-              title: Text(p.name.isEmpty ? 'Unnamed device' : p.name),
-              subtitle: Text(
-                p.connected
-                    ? 'Connected · syncs ${p.collections.where((c) => c != 'group').join(', ')}'
-                    : 'Not connected',
+              leading: Icon(
+                !p.connected
+                    ? Icons.link_off
+                    : p.path == 'relay'
+                        ? Icons.cloud_sync_outlined
+                        : Icons.link,
+                color: p.connected ? Theme.of(context).colorScheme.primary : null,
               ),
-              onTap: () => _deviceDetails(context, p),
+              title: Text(p.name.isEmpty ? 'Unnamed device' : p.name),
+              subtitle: Text(peerSummary(p)),
+              onTap: () => _deviceDetails(context, p.id),
             ),
           const SizedBox(height: 96),
         ]),
@@ -94,51 +98,129 @@ class DevicesPage extends StatelessWidget {
     );
   }
 
-  void _deviceDetails(BuildContext context, rust.PeerView p) {
+  void _deviceDetails(BuildContext context, String id) {
     showModalBottomSheet(
       context: context,
       showDragHandle: true,
-      builder: (context) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
-          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(p.name, style: Theme.of(context).textTheme.titleLarge),
-            const SizedBox(height: 8),
-            SelectableText(p.id, style: const TextStyle(fontFamily: 'monospace', fontSize: 12)),
-            const SizedBox(height: 24),
+      isScrollControlled: true,
+      builder: (context) => _DeviceSheet(id: id),
+    );
+  }
+}
+
+/// One line about a device for lists.
+String peerSummary(rust.PeerView p) {
+  if (!p.connected) {
+    return p.lastSeenMs == null ? 'Not connected yet' : 'Offline · last seen ${formatAgo(p.lastSeenMs)}';
+  }
+  final how = p.path == 'relay' ? 'via relay' : 'directly';
+  final sync = switch (p.inSync) {
+    true => 'up to date',
+    false when p.pendingDocs > 0 => 'syncing ${plural(p.pendingDocs, 'item')}',
+    _ => 'comparing',
+  };
+  return 'Connected $how · ${p.rttMs} ms · $sync';
+}
+
+/// Details of a device, kept current while open.
+class _DeviceSheet extends StatelessWidget {
+  const _DeviceSheet({required this.id});
+  final String id;
+
+  @override
+  Widget build(BuildContext context) {
+    final state = AppScope.of(context);
+    final p = state.status?.peers.where((p) => p.id == id).firstOrNull;
+    if (p == null) return const SizedBox(height: 120, child: Center(child: Text('Device removed')));
+    final theme = Theme.of(context);
+    Widget row(IconData icon, String title, String value) => ListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          leading: Icon(icon),
+          title: Text(title),
+          subtitle: SelectableText(value),
+        );
+    final collections = p.collections.where((c) => c != 'group').join(', ');
+    return SafeArea(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(p.name, style: theme.textTheme.titleLarge),
+          const SizedBox(height: 8),
+          SelectableText(p.id, style: const TextStyle(fontFamily: 'monospace', fontSize: 12)),
+          const SizedBox(height: 8),
+          if (p.connected) ...[
+            row(
+              p.path == 'relay' ? Icons.cloud_sync_outlined : Icons.link,
+              p.path == 'relay' ? 'Connected through a relay' : 'Connected directly',
+              p.path == 'relay'
+                  ? '${p.remote}\nNo direct path through the NATs (yet); traffic stays end-to-end encrypted.'
+                  : p.remote,
+            ),
+            if (p.otherPaths.isNotEmpty) row(Icons.alt_route, 'Other paths', p.otherPaths.join('\n')),
+            row(Icons.timer_outlined, 'Round trip', '${p.rttMs} ms · connected ${formatSince(p.connectedSinceMs)}'),
+            row(Icons.data_usage, 'Traffic',
+                '${formatBytes(p.sentBytes.toInt())} sent · ${formatBytes(p.receivedBytes.toInt())} received'),
+            row(
+              p.inSync == true ? Icons.check_circle_outline : Icons.sync,
+              'Sync',
+              p.inSync == true
+                  ? 'Up to date${p.lastChangeMs != null ? ' · last change ${formatAgo(p.lastChangeMs)}' : ''}'
+                  : p.pendingDocs > 0
+                      ? 'Syncing ${plural(p.pendingDocs, 'item')}'
+                      : 'Comparing',
+            ),
+            if (collections.isNotEmpty) row(Icons.folder_shared_outlined, 'Syncs', collections),
+          ] else ...[
+            row(Icons.link_off, 'Not connected', 'Last seen ${formatAgo(p.lastSeenMs)}'),
+            row(Icons.history, 'Last fully synced', formatAgo(p.lastSyncedMs)),
+          ],
+          const SizedBox(height: 16),
+          Wrap(spacing: 8, runSpacing: 8, children: [
             FilledButton.tonalIcon(
-              icon: const Icon(Icons.delete_forever),
-              label: const Text('Remove from group'),
-              style: FilledButton.styleFrom(
-                foregroundColor: Theme.of(context).colorScheme.onErrorContainer,
-                backgroundColor: Theme.of(context).colorScheme.errorContainer,
-              ),
-              onPressed: () async {
-                final ok = await showDialog<bool>(
-                  context: context,
-                  builder: (context) => AlertDialog(
-                    title: Text('Remove ${p.name}?'),
-                    content: const Text(
-                      'No device in the group will sync with it again. It keeps the data it already has. '
-                      'This can\'t be undone.',
-                    ),
-                    actions: [
-                      TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
-                      TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Remove')),
-                    ],
-                  ),
-                );
-                if (ok != true || !context.mounted) return;
-                try {
-                  rust.removeDevice(id: p.id);
-                } catch (e) {
-                  if (context.mounted) _snack(context, errorText(e));
-                }
-                if (context.mounted) Navigator.pop(context);
-              },
+              icon: const Icon(Icons.upload_file),
+              label: const Text('Send files'),
+              onPressed: () => sendFilesFlow(context, p),
+            ),
+            FilledButton.tonalIcon(
+              icon: const Icon(Icons.swap_horiz),
+              label: const Text('Forward a port'),
+              onPressed: p.connected ? () => forwardPortFlow(context, p) : null,
             ),
           ]),
-        ),
+          const SizedBox(height: 24),
+          FilledButton.tonalIcon(
+            icon: const Icon(Icons.delete_forever),
+            label: const Text('Remove from group'),
+            style: FilledButton.styleFrom(
+              foregroundColor: theme.colorScheme.onErrorContainer,
+              backgroundColor: theme.colorScheme.errorContainer,
+            ),
+            onPressed: () async {
+              final ok = await showDialog<bool>(
+                context: context,
+                builder: (context) => AlertDialog(
+                  title: Text('Remove ${p.name}?'),
+                  content: const Text(
+                    'No device in the group will sync with it again. It keeps the data it already has. '
+                    'This can\'t be undone.',
+                  ),
+                  actions: [
+                    TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+                    TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Remove')),
+                  ],
+                ),
+              );
+              if (ok != true || !context.mounted) return;
+              try {
+                rust.removeDevice(id: p.id);
+              } catch (e) {
+                if (context.mounted) _snack(context, errorText(e));
+              }
+              if (context.mounted) Navigator.pop(context);
+            },
+          ),
+        ]),
       ),
     );
   }

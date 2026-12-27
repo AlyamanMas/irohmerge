@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../format.dart';
 import '../main.dart';
 import '../src/rust/api.dart' as rust;
 
@@ -36,7 +37,7 @@ class HomePage extends StatelessWidget {
                     ? 'Not paired with any device yet'
                     : '$connected of ${s.peers.length} device${s.peers.length == 1 ? '' : 's'} connected',
               ),
-              onTap: () => onNavigate(1),
+              onTap: () => onNavigate(Pages.devices),
             ),
           ),
         ),
@@ -46,7 +47,7 @@ class HomePage extends StatelessWidget {
             child: FilledButton.icon(
               icon: const Icon(Icons.add_link),
               label: const Text('Pair a device'),
-              onPressed: () => onNavigate(1),
+              onPressed: () => onNavigate(Pages.devices),
             ),
           ),
         for (final w in s.warnings)
@@ -56,7 +57,7 @@ class HomePage extends StatelessWidget {
             child: ListTile(
               leading: Icon(Icons.warning_amber, color: theme.colorScheme.onErrorContainer),
               title: Text(w, style: TextStyle(color: theme.colorScheme.onErrorContainer)),
-              onTap: () => onNavigate(3),
+              onTap: () => onNavigate(Pages.settings),
             ),
           ),
         const SizedBox(height: 8),
@@ -69,33 +70,51 @@ class HomePage extends StatelessWidget {
             rust.VaultState.locked => 'Locked: not syncing until unlocked',
             rust.VaultState.unlocked => 'Unlocked and syncing',
           },
-          onTap: () => onNavigate(2),
+          onTap: () => onNavigate(Pages.passwords),
         ),
         _Collection(
           icon: Icons.notes,
           title: 'Notes',
           enabled: enabled.contains('notes'),
           subtitle: '${s.notes} note${s.notes == 1 ? '' : 's'}',
-          onTap: () => onNavigate(3),
+          onTap: () => onNavigate(Pages.settings),
         ),
         _Collection(
           icon: Icons.contacts,
           title: 'Contacts',
           enabled: enabled.contains('contacts'),
           subtitle: '${s.contacts} contact${s.contacts == 1 ? '' : 's'}',
-          onTap: () => onNavigate(3),
+          onTap: () => onNavigate(Pages.settings),
         ),
         _Collection(
           icon: Icons.event,
           title: 'Calendars',
           enabled: enabled.contains('calendars'),
           subtitle: '${s.calendarItems} event${s.calendarItems == 1 ? '' : 's'} and tasks',
-          onTap: () => onNavigate(3),
+          onTap: () => onNavigate(Pages.settings),
+        ),
+        const Divider(),
+        _Collection(
+          icon: Icons.swap_vert,
+          title: 'Files and ports',
+          enabled: true,
+          subtitle: _transfersSummary(s),
+          onTap: () => onNavigate(Pages.transfers),
         ),
         const SizedBox(height: 24),
       ]),
     ]);
   }
+}
+
+String _transfersSummary(rust.StatusView s) {
+  final active = s.transfers.where((t) => t.state == 'active' || t.state == 'queued').length;
+  final parts = [
+    if (active > 0) '${plural(active, 'transfer')} in progress',
+    if (s.forwards.isNotEmpty) plural(s.forwards.length, 'port forward'),
+    if (s.exposed.isNotEmpty) '${plural(s.exposed.length, 'service')} exposed',
+  ];
+  return parts.isEmpty ? 'Send files to your devices, forward ports' : parts.join(' · ');
 }
 
 class _Collection extends StatelessWidget {

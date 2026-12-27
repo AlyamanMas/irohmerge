@@ -152,8 +152,7 @@ class _UnlockState extends State<_Unlock> {
   Future<void> _submit() async {
     setState(() => _busy = true);
     try {
-      await rust.vaultUnlock(passphrase: _pass.text, remember: false);
-      if (_remember) await Glue.rememberKey(rust.vaultExportKey());
+      await Glue.unlock(_pass.text, remember: _remember);
       if (mounted) AppScope.of(context).refresh();
     } catch (e) {
       if (mounted) _snack(context, errorText(e));
@@ -178,7 +177,10 @@ class _UnlockState extends State<_Unlock> {
         title: const Text('Stay unlocked'),
         subtitle: Text(Glue.isAndroid
             ? 'Keeps the key in the Android Keystore, so sync works in the background after restarts.'
-            : 'Keeps the key in the system credential store.'),
+            : Glue.usesDaemon
+                ? 'Keeps the key in the daemon\'s data directory, so it unlocks after restarts. '
+                    'Anyone who can read that directory can read your passwords.'
+                : 'Keeps the key in the system credential store.'),
         contentPadding: EdgeInsets.zero,
       ),
       const SizedBox(height: 12),

@@ -6,7 +6,6 @@ import 'package:flutter/foundation.dart';
 
 import 'platform.dart';
 import 'src/rust/api.dart' as rust;
-import 'src/rust/runtime.dart' as rust;
 
 class AppState extends ChangeNotifier {
   late final String dataDir;
@@ -46,7 +45,7 @@ class AppState extends ChangeNotifier {
       }
       startError = null;
     } catch (e) {
-      startError = errorText(e);
+      startError = Glue.usesDaemon ? _daemonError(e) : errorText(e);
     }
     starting = false;
     refresh();
@@ -67,16 +66,30 @@ class AppState extends ChangeNotifier {
     if (_disposed) return;
     try {
       status = rust.status();
-    } catch (_) {
+      if (Glue.usesDaemon) startError = null;
+    } catch (e) {
       status = null;
+      // The daemon stopped: say so instead of waiting forever.
+      if (Glue.usesDaemon && !starting) startError = _daemonError(e);
     }
     notifyListeners();
   }
 
-  rust.Settings get settings => rust.loadSettings(dataDir: dataDir);
+  String _daemonError(Object e) =>
+      'Can\'t reach the irohmerge daemon at ${rust.daemonSocket()}.\n\n'
+      'Start it with "systemctl --user start irohmerged" or by running irohmerged '
+      '(on NixOS: services.irohmerge.enable).\n\n${errorText(e)}';
+
+  rust.SettingsPage get settingsPage => rust.loadSettings();
+
+  rust.Settings get settings => settingsPage.settings;
+
+  /// Increases whenever settings are applied, so pages showing them can reload.
+  int settingsVersion = 0;
 
   Future<void> applySettings(rust.Settings s) async {
-    await rust.applySettings(dataDir: dataDir, settings: s);
+    await rust.applySettings(settings: s);
+    settingsVersion++;
     refresh();
   }
 
