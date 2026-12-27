@@ -225,3 +225,37 @@ async fn forward_ports_to_exposed_services() {
     a.shutdown().await;
     b.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_an_interrupted_download_refuses_the_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let lookup = iroh::address_lookup::MemoryLookup::new();
+    let a = start(config(dir.path(), "alpha", &lookup), &lookup).await;
+    let b = start(config(dir.path(), "beta", &lookup), &lookup).await;
+    pair(&a, &b).await;
+    let beta = a.resolve_device("beta").unwrap();
+
+    let file = dir.path().join("large.bin");
+    std::fs::write(&file, vec![7u8; 400_000_000]).unwrap();
+    a.send_files(&beta, std::slice::from_ref(&file), false).unwrap();
+    eventually("download started", || b.transfers().iter().any(|t| t.transferred > 0)).await;
+    // The sender goes away mid-transfer: the download is interrupted, and cancelled here.
+    a.shutdown().await;
+    drop(a);
+    eventually("interrupted", || b.transfers().iter().any(|t| t.state == TransferState::Failed)).await;
+    let id = b.transfers()[0].id.clone();
+    b.cancel_transfer(&id).unwrap();
+    assert_eq!(b.transfers()[0].state, TransferState::Cancelled);
+
+    // The sender retries after a restart and is refused; nothing is saved.
+    let a = start(config(dir.path(), "alpha", &lookup), &lookup).await;
+    eventually("sender gives up", || {
+        a.transfers().iter().any(|t| t.state == TransferState::Failed && t.error.as_deref().is_some_and(|e| e.contains("cancelled")))
+    })
+    .await;
+    let down = dir.path().join("beta-downloads");
+    let left: Vec<_> = std::fs::read_dir(&down).map(|d| d.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
+    assert!(left.is_empty(), "{left:?}");
+    a.shutdown().await;
+    b.shutdown().await;
+}

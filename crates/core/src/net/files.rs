@@ -38,6 +38,8 @@ use crate::store::Store;
 pub const FILES_ALPN: &[u8] = b"irohmerge/files/1";
 const LABEL: &str = "irohmerge v1 files";
 const OUTBOX_TABLE: &str = "outbox";
+/// Incoming transfers cancelled here: refused when the sender retries.
+const REFUSED_TABLE: &str = "files-refused";
 const CHUNK: usize = 256 * 1024;
 /// Partial files that haven't been resumed for this long are deleted.
 const PARTIAL_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -251,10 +253,20 @@ impl Files {
                 let _ = std::fs::remove_file(&item.path);
             }
         }
+        let dir = self.dir();
         let mut entries = self.entries.lock().unwrap();
         let e = entries.get_mut(&id).context("no such transfer")?;
         e.cancel.store(true, Ordering::SeqCst);
-        if !e.info.state.finished() && (e.info.state == TransferState::Queued || item.is_some()) {
+        let incoming = e.info.direction == Direction::Receive
+            && !matches!(e.info.state, TransferState::Done | TransferState::Cancelled);
+        if incoming {
+            // Also when interrupted: the sender retries, and must be refused then.
+            self.store.kv_put(REFUSED_TABLE, &hex(&id), &[])?;
+            if let Some(dir) = dir {
+                let _ = std::fs::remove_file(dir.join(format!(".irohmerge-{}.part", hex(&id))));
+            }
+        }
+        if incoming || (!e.info.state.finished() && (e.info.state == TransferState::Queued || item.is_some())) {
             e.info.state = TransferState::Cancelled;
             e.info.updated = now_ms();
             let _ = self.events.send(e.info.clone());
@@ -539,6 +551,10 @@ impl Files {
             tx.send(&Msg::Reject { reason: format!("unusable file name {name:?}") }).await?;
             return Ok(());
         };
+        if self.store.kv_get(REFUSED_TABLE, &hex(&id))?.is_some() {
+            tx.send(&Msg::Reject { reason: "cancelled on the receiving device".into() }).await?;
+            return Ok(());
+        }
         let part = dir.join(format!(".irohmerge-{}.part", hex(&id)));
         let mut offset = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
         if offset > size {
