@@ -14,6 +14,12 @@
 //!
 //! Before overwriting a file, its content is checked again, so an edit made while
 //! reconciling is picked up next round instead of being clobbered.
+//!
+//! Shadows belong to one folder, identified by a random id in a hidden marker file. When
+//! the marker is missing or different (another folder was chosen, or the folder is an
+//! unmounted mount point), the shadows are dropped and files are matched to notes by path
+//! instead, so nothing is mistaken for a deletion. Files or folders that can't be read are
+//! never treated as deleted either.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -32,6 +38,9 @@ use tracing::{debug, info, warn};
 pub const ORIGIN: Origin = Origin::Local("notes-folder");
 const SHADOW: &str = "notes-shadow";
 const TMP_SUFFIX: &str = ".irohmerge-tmp";
+/// Marker file holding the folder's id, and the kv table remembering the id we synced with.
+const MARKER: &str = ".irohmerge-notes";
+const FOLDER: &str = "notes-folder";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Shadow {
@@ -82,6 +91,20 @@ pub struct Report {
     pub removed: usize,
 }
 
+/// The Markdown files in the folder, and the paths (files or folders) that couldn't be read.
+#[derive(Debug, Default)]
+struct Scan {
+    files: BTreeMap<String, String>,
+    unreadable: Vec<String>,
+}
+
+impl Scan {
+    /// Whether `rel` might exist but couldn't be read (so its absence means nothing).
+    fn unreadable(&self, rel: &str) -> bool {
+        self.unreadable.iter().any(|u| rel == u || rel.strip_prefix(u.as_str()).is_some_and(|r| r.starts_with('/')))
+    }
+}
+
 pub struct NotesFolder {
     notes: Notes,
     store: Arc<Store>,
@@ -126,15 +149,50 @@ impl NotesFolder {
         p
     }
 
-    /// All Markdown files in the folder, by relative path.
-    fn scan(&self) -> Result<BTreeMap<String, String>> {
-        let mut out = BTreeMap::new();
+    /// Make sure the shadows belong to this folder; drop them if not. See the module docs.
+    fn check_folder(&self) -> Result<()> {
+        let marker = self.root.join(MARKER);
+        let on_disk = match std::fs::read_to_string(&marker) {
+            Ok(s) => Some(s.trim().to_owned()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", marker.display())),
+        };
+        let known = self.store.kv_get(FOLDER, "id")?.map(|v| String::from_utf8_lossy(&v).into_owned());
+        if on_disk.is_some() && on_disk == known {
+            return Ok(());
+        }
+        let shadows = self.store.kv_scan(SHADOW, "")?;
+        if !shadows.is_empty() {
+            info!(folder = %self.root.display(), "notes folder is new or was replaced; matching files to notes by path");
+            for (k, _) in shadows {
+                self.store.kv_delete(SHADOW, &k)?;
+            }
+        }
+        let id = match on_disk {
+            Some(id) if !id.is_empty() => id,
+            _ => {
+                let id = DocId::random().to_hex();
+                std::fs::write(&marker, &id).with_context(|| format!("writing {}", marker.display()))?;
+                id
+            }
+        };
+        self.store.kv_put(FOLDER, "id", id.as_bytes())
+    }
+
+    /// All Markdown files in the folder, by relative path. The folder itself must be
+    /// readable; anything below it that isn't is reported as unreadable.
+    fn scan(&self) -> Result<Scan> {
+        let mut out = Scan::default();
         let mut stack = vec![(self.root.clone(), String::new())];
         while let Some((dir, prefix)) = stack.pop() {
             let entries = match std::fs::read_dir(&dir) {
                 Ok(e) => e,
+                Err(e) if prefix.is_empty() => {
+                    return Err(e).with_context(|| format!("reading notes folder {}", dir.display()));
+                }
                 Err(e) => {
                     warn!("reading {}: {e}", dir.display());
+                    out.unreadable.push(prefix);
                     continue;
                 }
             };
@@ -152,11 +210,17 @@ impl NotesFolder {
                     match std::fs::read(entry.path()) {
                         Ok(bytes) => match String::from_utf8(bytes) {
                             Ok(s) => {
-                                out.insert(rel, s);
+                                out.files.insert(rel, s);
                             }
-                            Err(_) => warn!("skipping {rel}: not valid UTF-8"),
+                            Err(_) => {
+                                warn!("skipping {rel}: not valid UTF-8");
+                                out.unreadable.push(rel);
+                            }
                         },
-                        Err(e) => warn!("reading {rel}: {e}"),
+                        Err(e) => {
+                            warn!("reading {rel}: {e}");
+                            out.unreadable.push(rel);
+                        }
                     }
                 }
             }
@@ -187,18 +251,28 @@ impl NotesFolder {
 
     pub fn reconcile(&self) -> Result<Report> {
         let mut report = Report::default();
-        let files = self.scan()?;
+        self.check_folder()?;
+        let scan = self.scan()?;
+        let files = &scan.files;
         let mut shadows = self.shadows()?;
         let by_path: HashMap<String, DocId> = shadows.iter().map(|(id, s)| (s.path.clone(), *id)).collect();
+        // Notes without a file yet (new from elsewhere, or after the folder changed), by path:
+        // a file with the same path and content is that note, not a new one.
+        let mut unshadowed: HashMap<String, Note> = HashMap::new();
+        for n in self.notes.all()? {
+            if !n.deleted && !shadows.contains_key(&n.id) {
+                unshadowed.entry(n.path.clone()).or_insert(n);
+            }
+        }
 
         // ---- import ----
         let vanished: Vec<DocId> = shadows
             .iter()
-            .filter(|(_, s)| !files.contains_key(&s.path))
+            .filter(|(_, s)| !files.contains_key(&s.path) && !scan.unreadable(&s.path))
             .map(|(id, _)| *id)
             .collect();
         let mut renamed: HashSet<DocId> = HashSet::new();
-        for (path, content) in &files {
+        for (path, content) in files {
             let h = hash(content);
             if let Some(id) = by_path.get(path) {
                 let shadow = &shadows[id];
@@ -216,6 +290,13 @@ impl NotesFolder {
                     shadows.insert(*id, s);
                     report.imported += 1;
                 }
+                continue;
+            }
+            if let Some(n) = unshadowed.remove(path).filter(|n| n.content == *content) {
+                debug!(%path, "file matches a note");
+                let s = Shadow { path: path.clone(), hash: h, heads: heads_of(&n.heads) };
+                self.set_shadow(&n.id, Some(&s))?;
+                shadows.insert(n.id, s);
                 continue;
             }
             let rename_of = vanished
@@ -291,7 +372,12 @@ impl NotesFolder {
                     continue;
                 }
                 let (from, to) = (self.abs(&s.path), self.abs(&path));
-                if from.exists() && !to.exists() {
+                if to.exists() {
+                    // The new path is still taken (e.g. by a note that moves away later in
+                    // this round): keep the file where it is and try again next round.
+                    continue;
+                }
+                if from.exists() {
                     if let Some(parent) = to.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
@@ -299,11 +385,18 @@ impl NotesFolder {
                     report.moved += 1;
                     shadow = Some(Shadow { path: path.clone(), hash: s.hash, heads: s.heads.clone() });
                 } else {
-                    let _ = std::fs::remove_file(&from);
                     shadow = None;
                 }
             }
-            let on_disk = std::fs::read_to_string(self.abs(&path)).ok();
+            let on_disk = match std::fs::read_to_string(self.abs(&path)) {
+                Ok(s) => Some(s),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    // Unreadable or not UTF-8: never overwrite what we can't see.
+                    warn!("not writing {path}: {e}");
+                    continue;
+                }
+            };
             if on_disk.as_deref() != Some(note.content.as_str()) {
                 // Only overwrite a file that is missing or still has the content we last
                 // synced. Anything else is a local edit (or an unrelated new file) that the
@@ -489,7 +582,7 @@ mod tests {
         e.notes.create("dup.md", "one", REMOTE).unwrap();
         e.notes.create("dup.md", "two", REMOTE).unwrap();
         e.folder.reconcile().unwrap();
-        let files = e.folder.scan().unwrap();
+        let files = e.folder.scan().unwrap().files;
         assert_eq!(files.len(), 2);
         assert!(files.contains_key("dup.md"));
         let mut contents: Vec<_> = files.values().cloned().collect();
@@ -512,5 +605,90 @@ mod tests {
             .unwrap();
         e.folder.reconcile().unwrap();
         assert!(!e.folder.root().parent().unwrap().join("escape.md").exists());
+    }
+
+    #[test]
+    fn another_folder_is_not_a_mass_deletion() {
+        let e = env();
+        e.folder.write_file("a.md", "one").unwrap();
+        e.folder.write_file("b.md", "two").unwrap();
+        e.folder.reconcile().unwrap();
+        // The user picks another folder, which already has a copy of one note.
+        let other = e._dir.path().join("elsewhere");
+        let moved = NotesFolder::new(e.store.clone(), &other).unwrap();
+        std::fs::write(other.join("a.md"), "one").unwrap();
+        let r = moved.reconcile().unwrap();
+        assert_eq!((r.deleted_locally, r.created, r.written), (0, 0, 1));
+        assert!(e.notes.all().unwrap().iter().all(|n| !n.deleted));
+        assert_eq!(std::fs::read_to_string(other.join("b.md")).unwrap(), "two");
+        assert_eq!(moved.reconcile().unwrap(), Report::default());
+        // Going back works the same way.
+        assert_eq!(e.folder.reconcile().unwrap(), Report::default());
+    }
+
+    #[test]
+    fn an_empty_mount_point_is_not_a_mass_deletion() {
+        let e = env();
+        e.folder.write_file("a.md", "one").unwrap();
+        e.folder.reconcile().unwrap();
+        // The folder is replaced by an empty directory (e.g. a drive that isn't mounted).
+        std::fs::remove_dir_all(e.folder.root()).unwrap();
+        std::fs::create_dir(e.folder.root()).unwrap();
+        let r = e.folder.reconcile().unwrap();
+        assert_eq!(r.deleted_locally, 0);
+        assert_eq!(file(&e, "a.md").as_deref(), Some("one"));
+        // A missing folder is an error, not an empty one.
+        std::fs::remove_dir_all(e.folder.root()).unwrap();
+        assert!(e.folder.reconcile().is_err());
+        assert!(e.notes.all().unwrap().iter().all(|n| !n.deleted));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_files_are_not_deletions_and_never_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let e = env();
+        e.folder.write_file("sub/a.md", "one").unwrap();
+        e.folder.write_file("b.md", "two").unwrap();
+        e.folder.reconcile().unwrap();
+        let sub = e.folder.abs("sub");
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root can read anything; the check only means something for normal users.
+        let blocked = std::fs::read_dir(&sub).is_err();
+        std::fs::write(e.folder.abs("b.md"), b"caf\xe9").unwrap();
+        let r = e.folder.reconcile();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(r.unwrap().deleted_locally, 0);
+        assert!(e.notes.all().unwrap().iter().all(|n| !n.deleted));
+        assert_eq!(std::fs::read(e.folder.abs("b.md")).unwrap(), b"caf\xe9");
+        if blocked {
+            assert_eq!(file(&e, "sub/a.md").as_deref(), Some("one"));
+        }
+
+        // A file we can't read at a note's path is left alone too.
+        let id = e.notes.create("latin1.md", "synced", REMOTE).unwrap();
+        std::fs::write(e.folder.abs("latin1.md"), b"\xff local").unwrap();
+        e.folder.reconcile().unwrap();
+        assert_eq!(std::fs::read(e.folder.abs("latin1.md")).unwrap(), b"\xff local");
+        assert!(!e.notes.read(&id).unwrap().unwrap().deleted);
+    }
+
+    #[test]
+    fn chained_remote_renames_lose_nothing() {
+        let e = env();
+        let a = e.notes.create("a.md", "A", REMOTE).unwrap();
+        let b = e.notes.create("b.md", "B", REMOTE).unwrap();
+        e.folder.reconcile().unwrap();
+        // Elsewhere: b.md -> c.md, then a.md -> b.md.
+        e.notes.set_path(&b, "c.md", REMOTE).unwrap();
+        e.notes.set_path(&a, "b.md", REMOTE).unwrap();
+        for _ in 0..3 {
+            e.folder.reconcile().unwrap();
+        }
+        assert_eq!(file(&e, "b.md").as_deref(), Some("A"));
+        assert_eq!(file(&e, "c.md").as_deref(), Some("B"));
+        assert_eq!(file(&e, "a.md"), None);
+        assert!(e.notes.all().unwrap().iter().all(|n| !n.deleted));
+        assert_eq!(e.folder.reconcile().unwrap(), Report::default());
     }
 }
