@@ -62,8 +62,9 @@ add_dependencies(${BINARY_NAME} flutter_assemble)
 
 # The irohmerge Rust library (crates/ffi), loaded by the Dart side through
 # flutter_rust_bridge from lib/ in the bundle. On Linux it talks to the irohmerged
-# daemon. Packagers can pass a prebuilt library with -DIROHMERGE_FFI_LIB=/path/to/.so.
-set(IROHMERGE_FFI_LIB "" CACHE FILEPATH "Prebuilt libirohmerge_ffi.so (default: build with cargo)")
+# daemon. Packagers can pass a prebuilt library with -DIROHMERGE_FFI_LIB=/path/to/.so or
+# the IROHMERGE_FFI_LIB environment variable.
+set(IROHMERGE_FFI_LIB "$ENV{IROHMERGE_FFI_LIB}" CACHE FILEPATH "Prebuilt libirohmerge_ffi.so (default: build with cargo)")
 if(IROHMERGE_FFI_LIB)
   set(IROHMERGE_SO "${IROHMERGE_FFI_LIB}")
 else()

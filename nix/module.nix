@@ -11,7 +11,9 @@
 #       notes.folder = "/home/alice/Notes";
 #       passwords.kdbx = "/home/alice/Passwords.kdbx";
 #       network.relay = [ "https://relay.example.org" ];   # optional self-hosted relay
+#       expose.ssh = "127.0.0.1:22";                         # reachable by paired devices
 #     };
+#     desktop = true;                                        # the desktop app
 #   };
 self:
 {
@@ -23,6 +25,7 @@ self:
 
 let
   cfg = config.services.irohmerge;
+  uid = config.users.users.${cfg.user}.uid or null;
   toml = pkgs.formats.toml { };
   socket = "/run/irohmerge/irohmerged.sock";
   configFile = toml.generate "irohmerge.toml" (
@@ -41,6 +44,15 @@ in
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
       defaultText = lib.literalExpression "irohmerge.packages.\${system}.default";
       description = "The irohmerge package to use.";
+    };
+
+    desktop = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Install the desktop app (`irohmerge-desktop`), a front end for the daemon. Its
+        settings page is read-only, since the module generates the configuration.
+      '';
     };
 
     user = lib.mkOption {
@@ -114,7 +126,10 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    environment.systemPackages = [ cfg.package ];
+    environment.systemPackages = [
+      cfg.package
+    ]
+    ++ lib.optional cfg.desktop self.packages.${pkgs.stdenv.hostPlatform.system}.irohmerge-desktop;
     environment.sessionVariables.IROHMERGE_SOCKET = socket;
 
     services.irohmerge.settings.passwords.unlock_key_file = lib.mkIf (cfg.vaultKeyCredential != null) (
@@ -131,7 +146,14 @@ in
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];
-      environment.RUST_LOG = lib.mkDefault "info,iroh=warn,noq=warn";
+      environment = {
+        RUST_LOG = lib.mkDefault "info,iroh=warn,noq=warn";
+      }
+      # Desktop notifications for received files go to the user's session bus.
+      // lib.optionalAttrs (uid != null) {
+        DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/${toString uid}/bus";
+      };
+      path = [ pkgs.libnotify ];
       serviceConfig = {
         ExecStart = "${lib.getExe' cfg.package "irohmerged"} --config ${configFile}";
         User = cfg.user;

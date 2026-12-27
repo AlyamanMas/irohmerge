@@ -29,6 +29,8 @@
       packages = forAllSystems (pkgs: rec {
         irohmerge = pkgs.callPackage ./nix/package.nix { };
         default = irohmerge;
+        # The desktop app (a front end for the daemon).
+        irohmerge-desktop = pkgs.callPackage ./nix/desktop.nix { };
         # Unfree (Android SDK); only for testing the app.
         android-emulator = import ./nix/android-emulator.nix {
           inherit nixpkgs;
