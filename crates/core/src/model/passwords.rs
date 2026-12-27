@@ -367,6 +367,11 @@ impl Passwords {
     /// history entry still references them.
     pub fn set_fields(&self, id: &DocId, changes: &BTreeMap<String, Option<PlainValue>>, origin: Origin) -> Result<()> {
         self.ensure_unlocked()?;
+        // Values that lost a concurrent write must be in the history before they are
+        // overwritten, or they'd be shredded below.
+        if self.has_conflicts(id)? {
+            self.preserve_conflicts(id, origin)?;
+        }
         let now = now_ms();
         let mut encrypted = BTreeMap::new();
         for (name, v) in changes {
@@ -395,6 +400,8 @@ impl Passwords {
             }
             referenced_keys(d)
         })?;
+        // Keys still used elsewhere (e.g. by a preserved conflict) stay live.
+        superseded.retain(|k| !referenced.contains(k));
         self.vault.shred(id, &superseded, &referenced)
     }
 
@@ -490,6 +497,7 @@ impl Passwords {
             }
             referenced_keys(d)
         })?;
+        keys.retain(|k| !referenced.contains(k));
         self.vault.shred(id, &keys, &referenced)?;
         Ok(count)
     }
@@ -712,6 +720,36 @@ mod tests {
         seen.sort();
         assert_eq!(seen, ["from-a", "from-b"]);
         // The old value "old" was overwritten on both sides and is unreadable everywhere.
+    }
+
+    #[test]
+    fn preserved_conflicts_survive_later_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, c) = (dev(&dir, "a"), dev(&dir, "b"), dev(&dir, "c"));
+        let id = DocId::random();
+        a.pw.ensure(&id, ItemKind::Entry, Origin::Local("t")).unwrap();
+        set(&a, &id, FIELD_PASSWORD, "old");
+        sync(&a, &b, &id);
+        set(&a, &id, FIELD_PASSWORD, "from-a");
+        set(&b, &id, FIELD_PASSWORD, "from-b");
+        sync(&a, &b, &id);
+        // No maintenance ran (e.g. its events were missed): editing again still keeps the
+        // losing value, readable by a device that joins later.
+        set(&a, &id, FIELD_PASSWORD, "newest");
+        sync(&a, &b, &id);
+        sync(&a, &c, &id);
+        for d in [&a, &b, &c] {
+            let item = d.pw.read(&id).unwrap().unwrap();
+            assert_eq!(item.fields[FIELD_PASSWORD].as_str(), Some("newest"));
+            let mut old: Vec<_> = item
+                .history
+                .iter()
+                .filter_map(|h| h.fields.get(FIELD_PASSWORD).and_then(|v| v.as_str()).map(str::to_owned))
+                .collect();
+            // The value that lost the conflict (the winner was simply edited).
+            assert!(old == ["from-a"] || old == ["from-b"], "{old:?}");
+            assert!(item.history.iter().all(|h| !h.unreadable.contains(&FIELD_PASSWORD.to_owned())));
+        }
     }
 
     #[test]

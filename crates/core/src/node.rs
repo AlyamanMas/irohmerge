@@ -1131,26 +1131,56 @@ fn dial_all(inner: &Arc<Inner>) -> Result<()> {
 /// longer referenced, and connect to newly added members.
 async fn maintenance_loop(inner: Arc<Inner>) {
     let mut events = inner.store.subscribe();
+    let mut collections = inner.collections_tx.subscribe();
+    let maintain = |doc: &crate::DocId| {
+        let r = (|| -> Result<()> {
+            if inner.passwords.has_conflicts(doc)? {
+                inner.passwords.preserve_conflicts(doc, Origin::Local("maintenance"))?;
+            }
+            inner.passwords.collect_garbage(doc)
+        })();
+        if let Err(e) = r {
+            warn!(%doc, "password maintenance: {e:#}");
+        }
+    };
+    // Events missed (too many at once, or while the vault was locked) are made up for by
+    // going through all password items.
+    let maintain_all = || {
+        if inner.passwords.vault().is_unlocked() {
+            for doc in inner.store.list(Collection::Passwords).unwrap_or_default() {
+                maintain(&doc);
+            }
+        }
+    };
+    let mut unlocked = false;
     loop {
-        let ev = match events.recv().await {
-            Ok(ev) => ev,
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(_) => return,
+        let ev = tokio::select! {
+            ev = events.recv() => match ev {
+                Ok(ev) => ev,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    maintain_all();
+                    continue;
+                }
+                Err(_) => return,
+            },
+            changed = collections.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let now = inner.passwords.vault().is_unlocked();
+                if now && !unlocked {
+                    maintain_all();
+                }
+                unlocked = now;
+                continue;
+            }
         };
         match ev.collection {
             Collection::Passwords if matches!(ev.origin, Origin::Remote(_)) => {
                 if !inner.passwords.vault().is_unlocked() {
                     continue;
                 }
-                let r = (|| -> Result<()> {
-                    if inner.passwords.has_conflicts(&ev.doc)? {
-                        inner.passwords.preserve_conflicts(&ev.doc, Origin::Local("maintenance"))?;
-                    }
-                    inner.passwords.collect_garbage(&ev.doc)
-                })();
-                if let Err(e) = r {
-                    warn!(doc = %ev.doc, "password maintenance: {e:#}");
-                }
+                maintain(&ev.doc);
             }
             Collection::Group => {
                 // Close sessions with removed members; dial new ones.
