@@ -20,6 +20,9 @@
 //!
 //! The books themselves live in one index document per collection.
 
+mod io;
+pub use io::ImportReport;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 

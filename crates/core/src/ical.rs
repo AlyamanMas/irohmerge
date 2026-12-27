@@ -54,15 +54,22 @@ fn unfold(input: &str) -> Vec<String> {
 
 /// Parse a single top-level component (a whole `.ics` or `.vcf` resource).
 pub fn parse(input: &str) -> Result<Component> {
+    let mut all = parse_all(input)?;
+    match all.len() {
+        1 => Ok(all.pop().expect("one component")),
+        _ => bail!("data after the end of the top-level component"),
+    }
+}
+
+/// Parse any number of top-level components, e.g. an address book exported as one `.vcf`
+/// file with many vCards.
+pub fn parse_all(input: &str) -> Result<Vec<Component>> {
     let mut stack: Vec<Component> = Vec::new();
-    let mut done: Option<Component> = None;
-    for line in unfold(input) {
+    let mut done: Vec<Component> = Vec::new();
+    for line in unfold(input.trim_start_matches('\u{feff}')) {
         let name = prop_name(&line).to_ascii_uppercase();
         match name.as_str() {
             "BEGIN" => {
-                if done.is_some() {
-                    bail!("data after the end of the top-level component");
-                }
                 stack.push(Component {
                     name: prop_value(&line).trim().to_ascii_uppercase(),
                     props: Vec::new(),
@@ -76,7 +83,7 @@ pub fn parse(input: &str) -> Result<Component> {
                 }
                 match stack.last_mut() {
                     Some(parent) => parent.subs.push(comp),
-                    None => done = Some(comp),
+                    None => done.push(comp),
                 }
             }
             _ => match stack.last_mut() {
@@ -88,7 +95,10 @@ pub fn parse(input: &str) -> Result<Component> {
     if !stack.is_empty() {
         bail!("unterminated component {}", stack.last().unwrap().name);
     }
-    done.ok_or_else(|| anyhow::anyhow!("no component found"))
+    if done.is_empty() {
+        bail!("no component found");
+    }
+    Ok(done)
 }
 
 /// Fold a line to at most 75 octets per physical line, never splitting a UTF-8 character.
