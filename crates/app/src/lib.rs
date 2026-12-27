@@ -3,15 +3,20 @@
 //!
 //! Shared by the Linux daemon and the Android/Windows apps.
 
-use std::collections::{BTreeSet, HashMap};
+pub mod host;
+pub mod settings;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, Result, bail};
 use irohmerge_core::model::dav::Dav;
 use irohmerge_core::model::passwords::{self, Item, ItemKind};
-use irohmerge_core::node::RelayConfig;
+use irohmerge_core::net::files::TransferInfo;
+use irohmerge_core::net::forward::{ForwardInfo, ForwardSpec};
+use irohmerge_core::node::{RelayConfig, Status};
 use irohmerge_core::store::Origin;
 use irohmerge_core::{Collection, DocId, Node, NodeConfig};
 use irohmerge_kdbx::KdbxBridge;
@@ -39,6 +44,37 @@ pub struct AppConfig {
     /// Hex vault key file to unlock with at startup.
     pub unlock_key_file: Option<PathBuf>,
     pub dav: Option<DavConfig>,
+    /// Where received files are saved (`None`: don't accept files).
+    pub files_dir: Option<PathBuf>,
+    /// Services other devices may forward ports to: name -> `host:port`.
+    pub exposed: BTreeMap<String, String>,
+    /// Local ports forwarded to other devices.
+    pub forwards: Vec<ForwardConfig>,
+}
+
+/// A local port forwarded to a service of another device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardConfig {
+    /// Device name or id.
+    pub device: String,
+    pub service: String,
+    /// `host:port` to listen on, or just a port (on 127.0.0.1).
+    pub listen: String,
+}
+
+impl ForwardConfig {
+    pub fn listen_addr(&self) -> Result<SocketAddr> {
+        parse_listen(&self.listen)
+    }
+}
+
+/// `host:port`, or a port on 127.0.0.1.
+pub fn parse_listen(s: &str) -> Result<SocketAddr> {
+    let s = s.trim();
+    if let Ok(port) = s.parse::<u16>() {
+        return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
+    }
+    s.parse().with_context(|| format!("{s:?} is not a port or an address like 127.0.0.1:2222"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,7 +104,15 @@ impl AppConfig {
                 username: "irohmerge".into(),
                 password_file: None,
             }),
+            files_dir: None,
+            exposed: BTreeMap::new(),
+            forwards: Vec::new(),
         }
+    }
+
+    /// The parts that can change without restarting.
+    fn without_live_parts(&self) -> AppConfig {
+        AppConfig { files_dir: None, exposed: BTreeMap::new(), forwards: Vec::new(), ..self.clone() }
     }
 }
 
@@ -108,15 +152,37 @@ pub struct HistoryList {
     pub entries: Vec<HistoryEntry>,
 }
 
+/// Everything a user interface shows on its overview, in one call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Overview {
+    pub status: Status,
+    pub remembered: bool,
+    pub has_kdbx_password: bool,
+    pub dav: DavInfo,
+    pub notes: usize,
+    pub contacts: usize,
+    pub calendar_items: usize,
+    /// Problems with the notes folder, KeePass file, CalDAV server or port forwards.
+    pub warnings: Vec<String>,
+    /// Where received files are saved (`None`: files are refused).
+    pub files_dir: Option<String>,
+    pub transfers: Vec<TransferInfo>,
+    pub forwards: Vec<ForwardInfo>,
+    /// Services this device exposes: name -> target.
+    pub exposed: BTreeMap<String, String>,
+}
+
 /// A running device.
 pub struct App {
-    pub config: AppConfig,
+    config: RwLock<AppConfig>,
     pub node: Arc<Node>,
     pub dav: Arc<Dav>,
     kdbx: Option<Arc<KdbxBridge>>,
     dav_info: DavInfo,
     /// Problems starting adapters, to show to the user.
-    pub warnings: Vec<String>,
+    warnings: Mutex<Vec<String>>,
+    /// Problems with configured port forwards (replaced on reconfiguration).
+    forward_warnings: Mutex<Vec<String>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -162,6 +228,8 @@ impl App {
         node_cfg.port = config.port;
         node_cfg.n0_discovery = config.n0_discovery;
         node_cfg.collections = enabled.clone();
+        node_cfg.files_dir = config.files_dir.clone();
+        node_cfg.exposed = config.exposed.clone();
         let node = Arc::new(Node::start(node_cfg).await?);
 
         let key_file = config
@@ -252,7 +320,118 @@ impl App {
             _ => DavInfo { enabled: false, url: String::new(), username: String::new(), password: String::new() },
         };
 
-        Ok(App { config, node, dav, kdbx, dav_info, warnings, tasks })
+        let app = App {
+            config: RwLock::new(config),
+            node,
+            dav,
+            kdbx,
+            dav_info,
+            warnings: Mutex::new(warnings),
+            forward_warnings: Mutex::new(Vec::new()),
+            tasks,
+        };
+        app.start_forwards().await;
+        Ok(app)
+    }
+
+    pub fn config(&self) -> AppConfig {
+        self.config.read().unwrap().clone()
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.config.read().unwrap().data_dir.clone()
+    }
+
+    pub fn warnings(&self) -> Vec<String> {
+        let mut w = self.warnings.lock().unwrap().clone();
+        w.extend(self.forward_warnings.lock().unwrap().iter().cloned());
+        w
+    }
+
+    /// (Re)start the configured port forwards.
+    async fn start_forwards(&self) {
+        self.node.remove_forwards(true);
+        let mut warnings = Vec::new();
+        let forwards = self.config.read().unwrap().forwards.clone();
+        for f in forwards {
+            let r = async {
+                let device = self.node.resolve_device(&f.device)?;
+                let spec = ForwardSpec { device, service: f.service.clone(), listen: f.listen_addr()? };
+                self.node.add_forward(spec, true).await
+            }
+            .await;
+            if let Err(e) = r {
+                warn!("port forward to {} on {}: {e:#}", f.service, f.device);
+                warnings.push(format!("Port forward to {} on {}: {e:#}", f.service, f.device));
+            }
+        }
+        *self.forward_warnings.lock().unwrap() = warnings;
+    }
+
+    /// Apply a new configuration without restarting, if only files or forwarding settings
+    /// changed. Returns false if a restart is needed.
+    pub async fn reconfigure(&self, new: &AppConfig) -> Result<bool> {
+        let old = self.config();
+        if old == *new {
+            return Ok(true);
+        }
+        if old.without_live_parts() != new.without_live_parts() {
+            return Ok(false);
+        }
+        *self.config.write().unwrap() = new.clone();
+        if old.files_dir != new.files_dir {
+            self.node.set_files_dir(new.files_dir.clone());
+        }
+        if old.exposed != new.exposed {
+            self.node.set_exposed(new.exposed.clone());
+        }
+        if old.forwards != new.forwards {
+            self.start_forwards().await;
+        }
+        Ok(true)
+    }
+
+    /// Forwards added at runtime (not from the configuration).
+    pub fn runtime_forwards(&self) -> Vec<ForwardSpec> {
+        self.node.forward_specs().into_iter().filter(|(_, p)| !p).map(|(s, _)| s).collect()
+    }
+
+    pub fn overview(&self) -> Result<Overview> {
+        let count = |c: Collection| self.node.store().list(c).map(|l| l.len()).unwrap_or(0);
+        Ok(Overview {
+            status: self.node.status()?,
+            remembered: self.is_remembered(),
+            has_kdbx_password: self.has_kdbx_password(),
+            dav: self.dav_info(),
+            notes: count(Collection::Notes),
+            // The index document of each kind isn't an item.
+            contacts: count(Collection::Contacts).saturating_sub(1),
+            calendar_items: count(Collection::Calendars).saturating_sub(1),
+            warnings: self.warnings(),
+            files_dir: self.node.files_dir().map(|d| d.display().to_string()),
+            transfers: self.node.transfers(),
+            forwards: self.node.forwards(),
+            exposed: self.node.exposed(),
+        })
+    }
+
+    /// Queue files for a device (by name or id).
+    pub fn send_files(&self, device: &str, paths: &[PathBuf], delete_after: bool) -> Result<usize> {
+        let peer = self.node.resolve_device(device)?;
+        self.node.send_files(&peer, paths, delete_after)
+    }
+
+    /// The services a device (by name or id) exposes.
+    pub async fn services(&self, device: &str) -> Result<Vec<String>> {
+        let peer = self.node.resolve_device(device)?;
+        self.node.remote_services(&peer).await
+    }
+
+    /// Forward a local port until the app stops (not saved in the configuration).
+    pub async fn add_forward(&self, device: &str, service: &str, listen: &str) -> Result<ForwardInfo> {
+        let device = self.node.resolve_device(device)?;
+        let spec = ForwardSpec { device, service: service.trim().to_owned(), listen: parse_listen(listen)? };
+        self.node.add_forward(spec, false).await
     }
 
     pub async fn shutdown(&self) {
@@ -278,11 +457,11 @@ impl App {
     pub fn remember(&self) -> Result<()> {
         let key = self.node.vault().export_key()?;
         let hex = zeroize::Zeroizing::new(data_encoding::HEXLOWER.encode(key.as_bytes()));
-        irohmerge_core::node::write_private(&remembered_key_path(&self.config.data_dir), hex.as_bytes())
+        irohmerge_core::node::write_private(&remembered_key_path(&self.data_dir()), hex.as_bytes())
     }
 
     pub fn forget(&self) -> Result<()> {
-        let p = remembered_key_path(&self.config.data_dir);
+        let p = remembered_key_path(&self.data_dir());
         if p.exists() {
             std::fs::remove_file(p)?;
         }
@@ -290,7 +469,7 @@ impl App {
     }
 
     pub fn is_remembered(&self) -> bool {
-        remembered_key_path(&self.config.data_dir).exists()
+        remembered_key_path(&self.data_dir()).exists()
     }
 
     /// Store the kdbx master password and reconcile right away, so a wrong password is
@@ -443,7 +622,7 @@ mod tests {
         cfg.notes_folder = Some(dir.path().join("notes"));
         cfg.dav = Some(DavConfig { listen: taken.local_addr().unwrap(), username: "u".into(), password_file: None });
         let app = App::start(cfg).await.unwrap();
-        assert_eq!(app.warnings.len(), 2, "{:?}", app.warnings);
+        assert_eq!(app.warnings().len(), 2, "{:?}", app.warnings());
         assert!(!app.dav_info().enabled);
         app.shutdown().await;
     }

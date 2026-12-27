@@ -2018,6 +2018,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "data-encoding",
+ "directories",
  "irohmerge-core",
  "irohmerge-dav",
  "irohmerge-kdbx",
