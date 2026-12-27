@@ -113,12 +113,43 @@ enum Cmd {
         #[arg(long, short, default_value = "0")]
         listen: String,
     },
+    /// Import a KeePass (.kdbx), vCard (.vcf) or iCalendar (.ics) file. Importing again
+    /// doesn't duplicate anything.
+    Import {
+        file: PathBuf,
+        /// Key file of a KeePass database.
+        #[arg(long)]
+        keyfile: Option<PathBuf>,
+    },
+    /// Export passwords (KeePass .kdbx), contacts (.vcf) or calendars (.ics) to a file.
+    Export {
+        #[arg(value_enum)]
+        what: ExportKind,
+        file: PathBuf,
+        /// Key file to protect a KeePass export with (in addition to or instead of a password).
+        #[arg(long)]
+        keyfile: Option<PathBuf>,
+        /// Replace the file if it exists.
+        #[arg(long)]
+        force: bool,
+    },
     /// List port forwards, or remove one.
     Forwards {
         /// Stop a forward (id from the listing).
         #[arg(long)]
         remove: Option<u64>,
     },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ExportKind {
+    Passwords,
+    Contacts,
+    Calendars,
+}
+
+fn absolute(p: &std::path::Path) -> Result<PathBuf> {
+    Ok(if p.is_absolute() { p.to_owned() } else { std::env::current_dir()?.join(p) })
 }
 
 #[derive(Subcommand)]
@@ -502,6 +533,42 @@ async fn run(cli: Cli) -> Result<()> {
                     println!("     last error: {e}");
                 }
             }
+        }
+        Cmd::Import { file, keyfile } => {
+            let path = std::fs::canonicalize(&file).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+            let is_kdbx = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("kdbx"));
+            let password = if is_kdbx { Some(prompt("Master password of the file (empty if none): ")?) } else { None };
+            let keyfile = keyfile.map(|k| absolute(&k)).transpose()?;
+            let Reply::Imported { summary } = req(Request::Import { path, password, keyfile }).await? else {
+                bail!("unexpected reply")
+            };
+            println!("Imported: {summary}.");
+        }
+        Cmd::Export { what, file, keyfile, force } => {
+            let kind = match what {
+                ExportKind::Passwords => irohmerge_ipc::DataKind::Passwords,
+                ExportKind::Contacts => irohmerge_ipc::DataKind::Contacts,
+                ExportKind::Calendars => irohmerge_ipc::DataKind::Calendars,
+            };
+            let password = if matches!(what, ExportKind::Passwords) {
+                println!("Choose a master password for the exported KeePass file.");
+                let a = prompt("Password: ")?;
+                let b = prompt("Repeat: ")?;
+                if *a.0 != *b.0 {
+                    bail!("the entries don't match");
+                }
+                Some(a)
+            } else {
+                None
+            };
+            let path = absolute(&file)?;
+            let keyfile = keyfile.map(|k| absolute(&k)).transpose()?;
+            let Reply::Exported { count } =
+                req(Request::Export { kind, path: path.clone(), password, keyfile, overwrite: force }).await?
+            else {
+                bail!("unexpected reply")
+            };
+            println!("Exported {count} item{} to {}.", if count == 1 { "" } else { "s" }, path.display());
         }
         Cmd::Dav => {
             let Reply::Dav(d) = req(Request::DavInfo).await? else { bail!("unexpected reply") };

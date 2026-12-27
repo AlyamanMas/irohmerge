@@ -152,6 +152,55 @@ pub struct HistoryList {
     pub entries: Vec<HistoryEntry>,
 }
 
+/// Data that can be imported from and exported to files of other apps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DataKind {
+    /// KeePass (`.kdbx`).
+    Passwords,
+    /// vCard (`.vcf`).
+    Contacts,
+    /// iCalendar (`.ics`).
+    Calendars,
+}
+
+impl DataKind {
+    /// The kind of a file, from its extension.
+    pub fn of_file(path: &Path) -> Result<DataKind> {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        Ok(match ext.as_str() {
+            "kdbx" => DataKind::Passwords,
+            "vcf" | "vcard" => DataKind::Contacts,
+            "ics" | "ical" | "ifb" => DataKind::Calendars,
+            _ => bail!("{} is not a KeePass (.kdbx), vCard (.vcf) or iCalendar (.ics) file", path.display()),
+        })
+    }
+
+    fn dav(self) -> Option<irohmerge_core::model::dav::DavKind> {
+        use irohmerge_core::model::dav::DavKind;
+        match self {
+            DataKind::Passwords => None,
+            DataKind::Contacts => Some(DavKind::Contacts),
+            DataKind::Calendars => Some(DavKind::Calendars),
+        }
+    }
+}
+
+/// Write a file through a temporary one, so a failure doesn't leave half a file.
+fn write_new_file(path: &Path, data: &[u8], overwrite: bool) -> Result<()> {
+    if path.exists() && !overwrite {
+        bail!("{} already exists", path.display());
+    }
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let name = path.file_name().context("no file name")?.to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.irohmerge-tmp"));
+    std::fs::write(&tmp, data).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 /// Everything a user interface shows on its overview, in one call.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Overview {
@@ -525,6 +574,57 @@ impl App {
         Ok(items)
     }
 
+    /// Import a KeePass, vCard or iCalendar file (by its extension). `password` and
+    /// `keyfile` open KeePass files. Returns a summary for the user.
+    pub async fn import_file(&self, path: &Path, password: Option<&str>, keyfile: Option<PathBuf>) -> Result<String> {
+        const IMPORT: Origin = Origin::Local("import");
+        let kind = DataKind::of_file(path)?;
+        if let Some(dav) = kind.dav() {
+            let data = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+            let r = self.dav.import(dav, irohmerge_core::model::dav::DEFAULT_BOOK, &data, IMPORT)?;
+            let what = if kind == DataKind::Contacts { "contact" } else { "event or task" };
+            let mut msg = format!("{} new, {} updated, {} unchanged", r.added, r.updated, r.unchanged);
+            if r.added + r.updated + r.unchanged == 1 {
+                msg = format!("1 {what}: {msg}");
+            }
+            if !r.failed.is_empty() {
+                msg.push_str(&format!("; {} failed: {}", r.failed.len(), r.failed.join("; ")));
+            }
+            return Ok(msg);
+        }
+        let (pw, store, path) = (self.node.passwords().clone(), self.node.store().clone(), path.to_owned());
+        let password = zeroize::Zeroizing::new(password.unwrap_or("").to_owned());
+        let r = tokio::task::spawn_blocking(move || irohmerge_kdbx::import_file(pw, store, &path, &password, keyfile)).await??;
+        let mut msg = format!("{} new, {} completed, {} unchanged", r.added, r.merged, r.unchanged);
+        if r.skipped_deleted > 0 {
+            msg.push_str(&format!(", {} skipped (deleted here)", r.skipped_deleted));
+        }
+        Ok(msg)
+    }
+
+    /// Export to a KeePass, vCard or iCalendar file. KeePass files are protected with
+    /// `password` and/or `keyfile`. Returns the number of entries, contacts or events.
+    pub async fn export_file(
+        &self,
+        kind: DataKind,
+        path: &Path,
+        password: Option<&str>,
+        keyfile: Option<PathBuf>,
+        overwrite: bool,
+    ) -> Result<usize> {
+        if let Some(dav) = kind.dav() {
+            let (data, n) = self.dav.export(dav, None)?;
+            write_new_file(path, data.as_bytes(), overwrite)?;
+            return Ok(n);
+        }
+        if path.exists() && !overwrite {
+            bail!("{} already exists", path.display());
+        }
+        let (pw, store, path) = (self.node.passwords().clone(), self.node.store().clone(), path.to_owned());
+        let password = zeroize::Zeroizing::new(password.unwrap_or("").to_owned());
+        tokio::task::spawn_blocking(move || irohmerge_kdbx::export_file(pw, store, &path, &password, keyfile)).await?
+    }
+
     /// Find a password entry by id or by (unique, case-insensitive) title.
     pub fn resolve_entry(&self, query: &str) -> Result<Item> {
         let pw = self.node.passwords();
@@ -606,6 +706,34 @@ mod tests {
         assert!(app.is_remembered());
         app.forget().unwrap();
         assert!(!app.is_remembered());
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn import_and_export_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::new(dir.path().join("data"), "test");
+        cfg.mdns = false;
+        cfg.n0_discovery = false;
+        cfg.relay = RelayConfig::Disabled;
+        cfg.dav = None;
+        let app = App::start(cfg).await.unwrap();
+        let vcf = dir.path().join("contacts.vcf");
+        std::fs::write(&vcf, "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ann\r\nEND:VCARD\r\n").unwrap();
+        let msg = app.import_file(&vcf, None, None).await.unwrap();
+        assert!(msg.contains("1 new"), "{msg}");
+        let out = dir.path().join("out.vcf");
+        assert_eq!(app.export_file(DataKind::Contacts, &out, None, None, false).await.unwrap(), 1);
+        assert!(std::fs::read_to_string(&out).unwrap().contains("FN:Ann"));
+        // No silent overwrites.
+        assert!(app.export_file(DataKind::Contacts, &out, None, None, false).await.is_err());
+        assert!(app.import_file(&dir.path().join("x.txt"), None, None).await.is_err());
+        // Passwords need the vault.
+        let kdbx = dir.path().join("p.kdbx");
+        assert!(app.export_file(DataKind::Passwords, &kdbx, Some("pw"), None, false).await.is_err());
+        app.node.init_vault(b"pw-pw-pw".to_vec().into()).await.unwrap();
+        assert_eq!(app.export_file(DataKind::Passwords, &kdbx, Some("pw"), None, false).await.unwrap(), 0);
+        assert!(app.import_file(&kdbx, Some("pw"), None).await.is_ok());
         app.shutdown().await;
     }
 

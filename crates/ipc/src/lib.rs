@@ -14,7 +14,7 @@ use irohmerge_core::net::forward::ForwardInfo;
 use irohmerge_core::node::{InviteInfo, Status};
 pub use irohmerge_app::host::SettingsView;
 pub use irohmerge_app::settings::Settings;
-pub use irohmerge_app::{DavInfo, HistoryEntry, HistoryList, Overview, PasswordSummary};
+pub use irohmerge_app::{DataKind, DavInfo, HistoryEntry, HistoryList, Overview, PasswordSummary};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -78,6 +78,23 @@ pub enum Request {
     /// Forward a local port (`port` or `host:port`) until the daemon stops.
     AddForward { device: String, service: String, listen: String },
     RemoveForward { id: u64 },
+    /// Import a KeePass (.kdbx), vCard (.vcf) or iCalendar (.ics) file (absolute path).
+    Import {
+        path: PathBuf,
+        /// For KeePass files.
+        password: Option<Secret>,
+        keyfile: Option<PathBuf>,
+    },
+    /// Export passwords, contacts or calendars to a file (absolute path).
+    Export {
+        kind: DataKind,
+        path: PathBuf,
+        /// For KeePass files.
+        password: Option<Secret>,
+        keyfile: Option<PathBuf>,
+        #[serde(default)]
+        overwrite: bool,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -100,6 +117,8 @@ pub enum Reply {
     Services { names: Vec<String> },
     Forwards { items: Vec<ForwardInfo> },
     Forward(ForwardInfo),
+    Imported { summary: String },
+    Exported { count: usize },
     Error { message: String },
 }
 

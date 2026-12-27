@@ -10,6 +10,13 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::{Reply, Request};
 
+fn absolute(p: &std::path::Path) -> Result<()> {
+    if !p.is_absolute() {
+        anyhow::bail!("{} is not an absolute path", p.display());
+    }
+    Ok(())
+}
+
 pub async fn handle(host: &Host, req: Request) -> Result<Reply> {
     // Requests that don't need a running node.
     match req {
@@ -106,6 +113,16 @@ pub async fn handle(host: &Host, req: Request) -> Result<Reply> {
         Request::RemoveForward { id } => {
             node.remove_forward(id)?;
             Reply::Ok
+        }
+        Request::Import { path, password, keyfile } => {
+            absolute(&path)?;
+            let password = password.as_ref().map(|p| p.0.as_str());
+            Reply::Imported { summary: app.import_file(&path, password, keyfile).await? }
+        }
+        Request::Export { kind, path, password, keyfile, overwrite } => {
+            absolute(&path)?;
+            let password = password.as_ref().map(|p| p.0.as_str());
+            Reply::Exported { count: app.export_file(kind, &path, password, keyfile, overwrite).await? }
         }
         Request::GetSettings | Request::ApplySettings { .. } | Request::WaitForChange { .. } => unreachable!("handled above"),
     })
