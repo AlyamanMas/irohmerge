@@ -46,6 +46,8 @@ pub const ORIGIN: Origin = Origin::Local("kdbx");
 /// Name of the vault secret holding the kdbx master password.
 pub const PASSWORD_SECRET: &str = "kdbx-password";
 const SHADOW: &str = "kdbx-shadow";
+/// Which database the shadows belong to: the UUID of its root group.
+const FILE: &str = "kdbx-file";
 const FIELD_NOTES_GROUP: &str = "s:Notes";
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,6 +429,12 @@ impl KdbxBridge {
         })?;
         let mut buf = Vec::new();
         db.save(&mut buf, self.key()?).context("encrypting kdbx")?;
+        // Keep the file's permissions (a new database is only readable by its owner).
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&self.path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o600)
+        };
         if self.path.exists() {
             let mut bak = self.path.clone().into_os_string();
             bak.push(".irohmerge.bak");
@@ -436,7 +444,14 @@ impl KdbxBridge {
         let tmp = self.path.with_file_name(format!(".{file_name}.irohmerge-tmp"));
         {
             use std::io::Write;
-            let mut f = std::fs::File::create(&tmp)?;
+            let _ = std::fs::remove_file(&tmp);
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, mode);
+            let mut f = opts.open(&tmp)?;
+            #[cfg(unix)]
+            f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))?;
             f.write_all(&buf)?;
             f.sync_all()?;
         }
@@ -456,6 +471,16 @@ impl KdbxBridge {
         // ---- import ----
         let existing = self.open()?;
         if let Some(db) = &existing {
+            let root = db.root().id().uuid();
+            if self.store.kv_get(FILE, "root")?.as_deref() != Some(root.as_bytes().as_slice()) && !shadows.is_empty() {
+                // Another database than the one last synced: nothing missing from it was
+                // deleted. Items are matched by UUID instead (see import_item).
+                info!(path = %self.path.display(), "kdbx file is a different database; merging it");
+                for id in shadows.keys() {
+                    self.store.kv_delete(SHADOW, &id.to_hex())?;
+                }
+                shadows.clear();
+            }
             let snaps = snapshot(db);
             let in_file: BTreeSet<DocId> = snaps.iter().map(|s| s.id).collect();
             for snap in &snaps {
@@ -495,6 +520,7 @@ impl KdbxBridge {
         for id in shadows.keys().filter(|id| !live.contains(id)) {
             self.store.kv_delete(SHADOW, &id.to_hex())?;
         }
+        self.store.kv_put(FILE, "root", db.root().id().uuid().as_bytes())?;
         if report != Report::default() {
             info!(?report, "kdbx file reconciled");
         }

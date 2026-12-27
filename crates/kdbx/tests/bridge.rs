@@ -247,3 +247,44 @@ fn import_and_export_files() {
     // The vault's bridged file was never involved.
     assert!(!d.path.exists());
 }
+
+/// Pointing the bridge at a different database merges it; nothing missing from it is
+/// deleted. Saving keeps the file's permissions.
+#[test]
+fn switching_databases_deletes_nothing() {
+    let d = dev();
+    let id = DocId::random();
+    d.pw.ensure(&id, ItemKind::Entry, REMOTE).unwrap();
+    d.pw.set_fields(&id, &BTreeMap::from([(passwords::FIELD_TITLE.to_owned(), Some(PlainValue::text("Mail", false)))]), REMOTE)
+        .unwrap();
+    d.bridge.reconcile().unwrap();
+
+    let other = d._dir.path().join("Other.kdbx");
+    let mut db = cheap_db();
+    let eid = EntryId::new();
+    {
+        let mut root = db.root_mut();
+        let mut e = root.add_entry_with_id(eid).unwrap();
+        e.set_unprotected("Title", "Bank");
+    }
+    let bank = DocId(*eid.uuid().as_bytes());
+    save(&db, &other);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let bridge = KdbxBridge::new(d.pw.clone(), d.store.clone(), &other, None);
+    let r = bridge.reconcile().unwrap();
+    assert_eq!(r.deleted_items, 0);
+    assert!(r.file_written);
+    assert_eq!(field(&d, &id, passwords::FIELD_TITLE).as_deref(), Some("Mail"));
+    assert_eq!(field(&d, &bank, passwords::FIELD_TITLE).as_deref(), Some("Bank"));
+    assert!(open(&other).entry(EntryId::from_uuid(uuid::Uuid::from_bytes(id.0))).is_some());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&other).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(bridge.reconcile().unwrap(), Default::default());
+}
