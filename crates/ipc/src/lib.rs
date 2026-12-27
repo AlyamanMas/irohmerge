@@ -1,15 +1,24 @@
-//! Control protocol between `irohmerged` and the `irohmerge` CLI: one JSON request per line
-//! over a Unix socket that only the owning user can access, answered by one JSON response.
+//! Control protocol between `irohmerged` and its clients (the `irohmerge` CLI and the
+//! desktop app): one JSON request per line over a Unix socket that only the owning user
+//! can access, answered by one JSON response.
+//!
+//! The apps that run irohmerge in-process use the same requests through [`handle`].
 
-use std::path::{Path, PathBuf};
+mod handle;
 
-use anyhow::{Context, Result, bail};
+use std::path::PathBuf;
+
 use irohmerge_core::Collection;
+use irohmerge_core::net::files::TransferInfo;
+use irohmerge_core::net::forward::ForwardInfo;
 use irohmerge_core::node::{InviteInfo, Status};
-pub use irohmerge_app::{DavInfo, HistoryEntry, HistoryList, PasswordSummary};
+pub use irohmerge_app::host::SettingsView;
+pub use irohmerge_app::settings::Settings;
+pub use irohmerge_app::{DavInfo, HistoryEntry, HistoryList, Overview, PasswordSummary};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use zeroize::Zeroizing;
+
+pub use handle::handle;
 
 /// Secrets travel as plain strings inside the (private) socket; they are wiped on drop.
 #[derive(Clone, Serialize, Deserialize)]
@@ -46,6 +55,29 @@ pub enum Request {
     History { entry: String, reveal: bool },
     DeleteHistory { entry: String, ids: Option<Vec<String>> },
     DavInfo,
+    /// Everything the app's overview shows.
+    Overview,
+    CancelInvite,
+    GetSettings,
+    ApplySettings { settings: Box<Settings> },
+    /// Wait until data changes or a transfer starts/ends, or the timeout passes.
+    WaitForChange { timeout_ms: u64 },
+    /// Queue files or folders (absolute paths) for a device (name or id).
+    SendFiles {
+        device: String,
+        paths: Vec<PathBuf>,
+        #[serde(default)]
+        delete_after: bool,
+    },
+    Transfers,
+    CancelTransfer { id: String },
+    ClearTransfers,
+    /// The services a device exposes for port forwarding.
+    Services { device: String },
+    Forwards,
+    /// Forward a local port (`port` or `host:port`) until the daemon stops.
+    AddForward { device: String, service: String, listen: String },
+    RemoveForward { id: u64 },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -60,8 +92,19 @@ pub enum Reply {
     Deleted { count: usize },
     Dav(DavInfo),
     Collections { enabled: Vec<Collection> },
+    Overview(Box<Overview>),
+    Settings(Box<SettingsView>),
+    Changed { changed: bool },
+    Queued { count: usize },
+    Transfers { items: Vec<TransferInfo> },
+    Services { names: Vec<String> },
+    Forwards { items: Vec<ForwardInfo> },
+    Forward(ForwardInfo),
     Error { message: String },
 }
+
+#[cfg(unix)]
+pub use client::call;
 
 /// Default socket location: `$XDG_RUNTIME_DIR/irohmerge/irohmerged.sock`.
 pub fn default_socket() -> PathBuf {
@@ -70,6 +113,15 @@ pub fn default_socket() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir);
     base.join("irohmerge").join("irohmerged.sock")
 }
+
+#[cfg(unix)]
+mod client {
+    use std::path::Path;
+
+    use anyhow::{Context, Result, bail};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    use super::{Reply, Request};
 
 /// Send one request and wait for the reply.
 pub async fn call(socket: &Path, req: &Request) -> Result<Reply> {
@@ -90,4 +142,5 @@ pub async fn call(socket: &Path, req: &Request) -> Result<Reply> {
         Reply::Error { message } => bail!(message),
         r => Ok(r),
     }
+}
 }
