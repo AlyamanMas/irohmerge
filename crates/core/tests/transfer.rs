@@ -140,6 +140,18 @@ async fn files_wait_for_offline_devices_and_can_be_refused() {
     })
     .await;
 
+    // A folder that can't be written: refused with the reason, not retried forever.
+    let blocker = dir.path().join("not-a-dir");
+    std::fs::write(&blocker, "").unwrap();
+    b.set_files_dir(Some(blocker.join("sub")));
+    let n = a.transfers().len();
+    a.send_files(&beta, std::slice::from_ref(&file), false).unwrap();
+    eventually("refused for the folder", || {
+        a.transfers().len() > n
+            && a.transfers().iter().any(|t| t.state == TransferState::Failed && t.error.as_deref().is_some_and(|e| e.contains("can't save")))
+    })
+    .await;
+
     a.shutdown().await;
     b.shutdown().await;
 }

@@ -539,15 +539,29 @@ impl Files {
             tx.send(&Msg::Reject { reason: format!("unusable file name {name:?}") }).await?;
             return Ok(());
         };
-        tokio::fs::create_dir_all(&dir).await.with_context(|| format!("creating {}", dir.display()))?;
         let part = dir.join(format!(".irohmerge-{}.part", hex(&id)));
         let mut offset = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
         if offset > size {
             offset = 0;
         }
-        let mut out = tokio::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part).await?;
-        out.set_len(offset).await?;
-        out.seek(std::io::SeekFrom::Start(offset)).await?;
+        let opened = async {
+            tokio::fs::create_dir_all(&dir).await?;
+            let mut out = tokio::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part).await?;
+            out.set_len(offset).await?;
+            out.seek(std::io::SeekFrom::Start(offset)).await?;
+            std::io::Result::Ok(out)
+        }
+        .await;
+        let mut out = match opened {
+            Ok(out) => out,
+            Err(e) => {
+                // E.g. no permission: retrying won't help, so tell the sender.
+                warn!("can't save received files in {}: {e}", dir.display());
+                tx.send(&Msg::Reject { reason: format!("the other device can't save files in {}: {e}", dir.display()) })
+                    .await?;
+                return Ok(());
+            }
+        };
 
         // Register (or resume) the transfer.
         let cancel = {
