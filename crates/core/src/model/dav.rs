@@ -288,12 +288,15 @@ impl Dav {
         })
     }
 
-    /// All books, creating the default one on first use.
+    /// All books. Until the index exists (nothing was changed here, and nothing synced
+    /// yet), there is just the default book. It isn't written then: a device that joins a
+    /// group would otherwise create its own copy, which could replace the group's
+    /// (renamed, recoloured or deleted) default book when they merge.
     pub fn books(&self, kind: DavKind) -> Result<Vec<Book>> {
         let c = kind.collection();
         let id = index_doc(kind);
         if !self.store.exists(c, &id)? {
-            self.create_book(kind, DEFAULT_BOOK, Self::default_name(kind), None, Origin::Local("dav"))?;
+            return Ok(vec![Book { id: DEFAULT_BOOK.into(), name: Self::default_name(kind).into(), color: None, description: None }]);
         }
         Ok(self
             .store
@@ -349,7 +352,16 @@ impl Dav {
         })
     }
 
+    /// Write the default book into the index if it's only implied so far (see `books`).
+    fn materialize_default(&self, kind: DavKind, id: &str, origin: Origin) -> Result<()> {
+        if id == DEFAULT_BOOK && !self.store.exists(kind.collection(), &index_doc(kind))? {
+            self.create_book(kind, DEFAULT_BOOK, Self::default_name(kind), None, origin)?;
+        }
+        Ok(())
+    }
+
     pub fn update_book(&self, kind: DavKind, id: &str, name: Option<&str>, color: Option<&str>, description: Option<&str>, origin: Origin) -> Result<()> {
+        self.materialize_default(kind, id, origin)?;
         self.store.update(kind.collection(), &index_doc(kind), origin, |d| {
             let books = get_map(d, &ROOT, "books")?.context("missing books")?;
             let b = get_map(d, &books, id)?.ok_or(DavError::NotFound)?;
@@ -368,6 +380,7 @@ impl Dav {
 
     /// Delete a book and all its items.
     pub fn delete_book(&self, kind: DavKind, id: &str, origin: Origin) -> Result<()> {
+        self.materialize_default(kind, id, origin)?;
         for item in self.items(kind, id)? {
             self.delete_item(kind, id, &item.href, None, origin)?;
         }
@@ -486,14 +499,15 @@ impl Dav {
         // vCard 3 allows contacts without UID; fall back to the resource name.
         let uid = comp.uid().unwrap_or_else(|| href.to_owned());
         let id = item_doc(kind, book, &uid);
+        // Every check comes before any change, so a refused PUT changes nothing.
+        if let Some(other) = self.item_meta(kind, &id)?
+            && other.href != href && existing.as_ref().is_none_or(|e| e.id != id) {
+                bail!(DavError::UidConflict(other.href));
+            }
         if let Some(e) = &existing
             && e.id != id {
                 // The client changed the UID of an existing resource: treat as replace.
                 self.delete_item(kind, book, href, None, origin)?;
-            }
-        if let Some(other) = self.item_meta(kind, &id)?
-            && other.href != href && existing.as_ref().is_none_or(|e| e.id != id) {
-                bail!(DavError::UidConflict(other.href));
             }
         self.store.ensure(kind.collection(), &id, origin, |d| {
             d.put(ROOT, "book", book)?;
@@ -617,6 +631,47 @@ mod tests {
             let mut d = from.read(c, &id, |d| d.fork()).unwrap().unwrap();
             to.update(c, &id, Origin::Local("t"), |x| Ok(x.merge(&mut d)?)).unwrap();
         }
+    }
+
+    #[test]
+    fn a_refused_uid_change_deletes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, dav) = setup(&dir, "a");
+        let k = DavKind::Calendars;
+        let o = Origin::Local("t");
+        dav.put(k, DEFAULT_BOOK, "a.ics", EV, None, false, o).unwrap();
+        dav.put(k, DEFAULT_BOOK, "b.ics", &EV.replace("UID:e1", "UID:e2"), None, false, o).unwrap();
+        // a.ics with b.ics's UID: refused, and a.ics is still there.
+        assert!(dav.put(k, DEFAULT_BOOK, "a.ics", &EV.replace("UID:e1", "UID:e2"), None, false, o).is_err());
+        assert!(dav.get(k, DEFAULT_BOOK, "a.ics").unwrap().is_some());
+        assert!(dav.get(k, DEFAULT_BOOK, "b.ics").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_new_device_keeps_the_groups_default_book() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sa, a) = setup(&dir, "a");
+        let (sb, b) = setup(&dir, "b");
+        let k = DavKind::Calendars;
+        let o = Origin::Local("t");
+        a.update_book(k, DEFAULT_BOOK, Some("Family"), Some("#ff0000"), None, o).unwrap();
+        // B uses its calendars before the first sync, and writes an event.
+        assert_eq!(b.books(k).unwrap()[0].name, "Calendar");
+        b.put(k, DEFAULT_BOOK, "e1.ics", EV, None, false, o).unwrap();
+        merge(&sa, &sb, k.collection());
+        merge(&sb, &sa, k.collection());
+        for d in [&a, &b] {
+            let books = d.books(k).unwrap();
+            assert_eq!(books.len(), 1);
+            assert_eq!((books[0].name.as_str(), books[0].color.as_deref()), ("Family", Some("#ff0000")));
+            assert_eq!(d.items(k, DEFAULT_BOOK).unwrap().len(), 1);
+        }
+        // A deleted default book stays deleted too.
+        a.delete_book(k, DEFAULT_BOOK, o).unwrap();
+        let (sc, c) = setup(&dir, "c");
+        c.books(k).unwrap();
+        merge(&sa, &sc, k.collection());
+        assert!(c.books(k).unwrap().is_empty());
     }
 
     #[test]
