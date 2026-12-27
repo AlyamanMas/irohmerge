@@ -82,14 +82,22 @@ impl Host {
         if !self.store.editable() {
             anyhow::bail!("the settings in {} can't be changed from here", self.store.location());
         }
+        let previous = self.store.load()?;
         self.store.save(s)?;
+        if let Err(e) = self.start().await {
+            // Don't leave settings saved that can't start: the next launch would fail too.
+            if let Err(e2) = self.store.save(&previous) {
+                warn!("restoring the previous settings: {e2:#}");
+            }
+            return Err(e);
+        }
         if let Ok(app) = self.app() {
             // Keep the group's view of this device's name current.
             if app.config().device_name != s.device_name {
                 let _ = app.node.rename(&s.device_name);
             }
         }
-        self.start().await
+        Ok(())
     }
 
     /// Start with the saved settings. If already running, apply changed settings, without
@@ -99,6 +107,7 @@ impl Host {
         let config = self.store.config()?;
         let current = self.app().ok();
         let mut carry = None;
+        let mut previous = None;
         if let Some(app) = current {
             if app.reconfigure(&config).await? {
                 return Ok(());
@@ -106,9 +115,25 @@ impl Host {
             // Applying settings shouldn't lock the password vault or drop forwards added
             // at runtime.
             carry = Some((app.node.vault().export_key().ok(), app.runtime_forwards()));
+            previous = Some(app.config());
             self.shutdown_app().await;
         }
-        let app = Arc::new(App::start(config).await?);
+        let (app, result) = match App::start(config).await {
+            Ok(app) => (app, Ok(())),
+            Err(e) => {
+                // Keep running with the settings that worked.
+                let Some(previous) = previous else { return Err(e) };
+                warn!("starting with the new settings: {e:#}; going back to the previous ones");
+                match App::start(previous).await {
+                    Ok(app) => (app, Err(e.context("the new settings couldn't be applied"))),
+                    Err(e2) => {
+                        warn!("restarting with the previous settings: {e2:#}");
+                        return Err(e);
+                    }
+                }
+            }
+        };
+        let app = Arc::new(app);
         if let Some((key, forwards)) = carry {
             if let Some(key) = key {
                 if let Err(e) = app.node.unlock_with_key(key) {
@@ -124,7 +149,7 @@ impl Host {
         let forwarder = tokio::spawn(forward_events(app.clone(), self.events.clone()));
         *self.running.lock().unwrap() = Some(Running { app, forwarder });
         let _ = self.events.send(HostEvent::Started);
-        Ok(())
+        result
     }
 
     pub async fn stop(&self) {
@@ -213,6 +238,18 @@ mod tests {
         assert!(dir.path().join("Notes").is_dir());
         assert_eq!(second.node.exposed()["ssh"], "127.0.0.1:22");
         drop(first);
+        drop(second);
+
+        // Settings that can't start (a port in use) are refused: the previous ones keep
+        // running, unlocked, and stay saved.
+        let taken = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let mut bad = s.clone();
+        bad.port = taken.local_addr().unwrap().port();
+        assert!(host.apply_settings(&bad).await.is_err());
+        let third = host.app().unwrap();
+        assert!(third.node.vault().is_unlocked());
+        assert_eq!(host.settings().unwrap().settings.port, s.port);
+        drop(third);
         host.stop().await;
         assert!(!host.is_running());
     }

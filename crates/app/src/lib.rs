@@ -259,6 +259,7 @@ fn dav_password(cfg: &DavConfig, data_dir: &Path) -> Result<String> {
         return Ok(s.trim().to_owned());
     }
     let pw = data_encoding::BASE32_NOPAD.encode(&rand::random::<[u8; 20]>()).to_lowercase();
+    std::fs::create_dir_all(data_dir)?;
     irohmerge_core::node::write_private(&p, pw.as_bytes())?;
     Ok(pw)
 }
@@ -279,6 +280,13 @@ impl App {
         node_cfg.collections = enabled.clone();
         node_cfg.files_dir = config.files_dir.clone();
         node_cfg.exposed = config.exposed.clone();
+        let dav_wanted = enabled.contains(&Collection::Contacts) || enabled.contains(&Collection::Calendars);
+        // Everything that can fail happens before the node starts, so a failed start
+        // leaves nothing running.
+        let dav_password = match &config.dav {
+            Some(dc) if dav_wanted => Some(dav_password(dc, &config.data_dir)?),
+            _ => None,
+        };
         let node = Arc::new(Node::start(node_cfg).await?);
 
         let key_file = config
@@ -342,10 +350,8 @@ impl App {
         };
 
         let dav = Arc::new(Dav::new(node.store().clone()));
-        let dav_wanted = enabled.contains(&Collection::Contacts) || enabled.contains(&Collection::Calendars);
-        let dav_info = match &config.dav {
-            Some(dc) if dav_wanted => 'dav: {
-                let password = dav_password(dc, &config.data_dir)?;
+        let dav_info = match (&config.dav, dav_password) {
+            (Some(dc), Some(password)) => 'dav: {
                 let listener = match tokio::net::TcpListener::bind(dc.listen).await {
                     Ok(l) => l,
                     Err(e) => {
@@ -357,7 +363,7 @@ impl App {
                 if !dc.listen.ip().is_loopback() {
                     warn!("the CalDAV/CardDAV server listens on {}, which is not a loopback address; it uses plain HTTP", dc.listen);
                 }
-                let addr = listener.local_addr()?;
+                let addr = listener.local_addr().unwrap_or(dc.listen);
                 let (d, user, pw) = (dav.clone(), dc.username.clone(), password.clone());
                 tasks.push(tokio::spawn(async move {
                     if let Err(e) = irohmerge_dav::serve(d, listener, &user, &pw).await {
