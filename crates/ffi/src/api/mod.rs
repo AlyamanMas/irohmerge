@@ -66,6 +66,18 @@ fn ok(r: Reply) -> Result<()> {
 
 #[frb(init)]
 pub fn init_app() {
+    // Errors shouldn't capture backtraces: the app doesn't show them, and on Linux the
+    // unwinder that libflutter_linux_gtk.so exports gets mixed with libgcc's and crashes
+    // (frb's setup would otherwise set RUST_BACKTRACE=1).
+    // SAFETY: called once at startup, before irohmerge starts any threads.
+    unsafe {
+        if std::env::var_os("RUST_LIB_BACKTRACE").is_none() {
+            std::env::set_var("RUST_LIB_BACKTRACE", "0");
+        }
+        if cfg!(target_os = "linux") && std::env::var_os("RUST_BACKTRACE").is_none() {
+            std::env::set_var("RUST_BACKTRACE", "0");
+        }
+    }
     flutter_rust_bridge::setup_default_user_utils();
     runtime::init_logging();
 }
