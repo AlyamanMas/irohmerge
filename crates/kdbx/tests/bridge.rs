@@ -219,7 +219,7 @@ fn import_and_export_files() {
 
     assert!(irohmerge_kdbx::import_file(d.pw.clone(), d.store.clone(), &other, "wrong", None).is_err());
     let r = irohmerge_kdbx::import_file(d.pw.clone(), d.store.clone(), &other, "other pass", None).unwrap();
-    assert_eq!(r.added, 3, "root, group and entry: {r:?}");
+    assert_eq!(r.added, 1, "{r:?}");
     let doc = DocId(*eid.uuid().as_bytes());
     assert_eq!(field(&d, &doc, passwords::FIELD_PASSWORD).as_deref(), Some("new"));
     assert_eq!(d.pw.read(&doc).unwrap().unwrap().history.len(), 1);
@@ -242,7 +242,7 @@ fn import_and_export_files() {
     // And imports into another vault.
     let d2 = dev();
     let r = irohmerge_kdbx::import_file(d2.pw.clone(), d2.store.clone(), &out, "export pass", None).unwrap();
-    assert!(r.added >= 2, "{r:?}");
+    assert_eq!(r.added, 1, "{r:?}");
     assert_eq!(field(&d2, &doc, passwords::FIELD_PASSWORD).as_deref(), Some("new"));
     // The vault's bridged file was never involved.
     assert!(!d.path.exists());

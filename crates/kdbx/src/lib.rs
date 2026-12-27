@@ -101,10 +101,10 @@ pub struct KdbxBridge {
     password: Option<Zeroizing<String>>,
 }
 
-/// What a one-off import did.
+/// What a one-off import did, counting entries (groups are imported too).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportReport {
-    /// Entries and groups that weren't in the vault.
+    /// Entries that weren't in the vault.
     pub added: usize,
     /// Entries already in the vault (same UUID) that got missing fields or history.
     pub merged: usize,
@@ -133,6 +133,12 @@ pub fn import_file(
     let mut report = ImportReport::default();
     for snap in snapshot(&db) {
         let current = b.pw.read(&snap.id)?;
+        if snap.kind == ItemKind::Group {
+            if current.as_ref().is_none_or(|c| !c.deleted) {
+                b.import_item(&key, &snap, None)?;
+            }
+            continue;
+        }
         match &current {
             Some(c) if c.deleted => report.skipped_deleted += 1,
             Some(_) => {
