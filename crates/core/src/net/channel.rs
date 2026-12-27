@@ -43,6 +43,44 @@ pub fn derive_session_keys(conn: &Connection, secret: &[u8], label: &str, dialer
     })
 }
 
+/// Open an extra encrypted stream on a connection. Each stream gets its own keys: the
+/// opener sends a random salt first, which is mixed into the key derivation (with the group
+/// secret and the TLS exporter), so nonces never repeat across streams.
+pub async fn open_stream(conn: &Connection, secret: &[u8], label: &str) -> Result<(Sender, Receiver)> {
+    let (mut send, recv) = conn.open_bi().await?;
+    let salt: [u8; 32] = rand::random();
+    send.write_all(&salt).await?;
+    let keys = derive_stream_keys(conn, secret, label, &salt, true)?;
+    Ok(secure(send, recv, &keys))
+}
+
+/// Accept a stream opened with [`open_stream`]. Returns `None` when the connection closed.
+pub async fn accept_stream(conn: &Connection, secret: &[u8], label: &str) -> Result<Option<(Sender, Receiver)>> {
+    let (send, mut recv) = match conn.accept_bi().await {
+        Ok(s) => s,
+        Err(_) if conn.close_reason().is_some() => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut salt = [0u8; 32];
+    recv.read_exact(&mut salt).await?;
+    let keys = derive_stream_keys(conn, secret, label, &salt, false)?;
+    Ok(Some(secure(send, recv, &keys)))
+}
+
+fn derive_stream_keys(conn: &Connection, secret: &[u8], label: &str, salt: &[u8; 32], opener: bool) -> Result<SessionKeys> {
+    let exported = exporter(conn, label)?;
+    let mut s = Vec::with_capacity(64);
+    s.extend_from_slice(&exported);
+    s.extend_from_slice(salt);
+    let o2a = crypto::hkdf(secret, &s, format!("{label} opener->acceptor").as_bytes());
+    let a2o = crypto::hkdf(secret, &s, format!("{label} acceptor->opener").as_bytes());
+    Ok(if opener {
+        SessionKeys { send: o2a, recv: a2o }
+    } else {
+        SessionKeys { send: a2o, recv: o2a }
+    })
+}
+
 /// TLS keying material for binding proofs to a connection.
 pub fn exporter(conn: &Connection, label: &str) -> Result<[u8; 32]> {
     let mut out = [0u8; 32];
@@ -87,6 +125,11 @@ pub fn secure(send: SendStream, recv: RecvStream, keys: &SessionKeys) -> (Sender
 impl Sender {
     pub async fn send<T: Serialize>(&mut self, msg: &T) -> Result<()> {
         let plain = zeroize::Zeroizing::new(postcard::to_stdvec(msg)?);
+        self.send_raw(&plain).await
+    }
+
+    /// Send a frame of raw bytes (for bulk data).
+    pub async fn send_raw(&mut self, plain: &[u8]) -> Result<()> {
         if plain.len() + 16 > MAX_FRAME {
             bail!("message too large ({} bytes)", plain.len());
         }
@@ -94,11 +137,16 @@ impl Sender {
         self.counter = self.counter.checked_add(1).context("nonce counter exhausted")?;
         let ct = self
             .cipher
-            .encrypt(&n, Payload { msg: &plain, aad: b"" })
+            .encrypt(&n, Payload { msg: plain, aad: b"" })
             .map_err(|_| anyhow::anyhow!("encryption failed"))?;
         self.stream.write_all(&(ct.len() as u32).to_be_bytes()).await?;
         self.stream.write_all(&ct).await?;
         Ok(())
+    }
+
+    /// Abort the stream; the peer's reads fail with `code`.
+    pub fn reset(&mut self, code: u32) {
+        let _ = self.stream.reset(code.into());
     }
 
     pub fn finish(mut self) -> Result<()> {
@@ -110,6 +158,20 @@ impl Sender {
 impl Receiver {
     /// Receive the next message. Returns `None` when the peer finished the stream cleanly.
     pub async fn recv<T: DeserializeOwned>(&mut self) -> Result<Option<T>> {
+        match self.recv_raw().await? {
+            Some(plain) => Ok(Some(postcard::from_bytes(&zeroize::Zeroizing::new(plain))?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Ask the peer to stop sending; its writes fail with `code`.
+    pub fn stop(&mut self, code: u32) {
+        let _ = self.stream.stop(code.into());
+    }
+
+    /// Receive the next frame as raw bytes. Returns `None` when the peer finished the
+    /// stream cleanly.
+    pub async fn recv_raw(&mut self) -> Result<Option<Vec<u8>>> {
         let mut len = [0u8; 4];
         match self.stream.read_exact(&mut len).await {
             Ok(()) => {}
@@ -124,11 +186,10 @@ impl Receiver {
         self.stream.read_exact(&mut ct).await?;
         let n = nonce(self.counter);
         self.counter = self.counter.checked_add(1).context("nonce counter exhausted")?;
-        let plain = zeroize::Zeroizing::new(
-            self.cipher
-                .decrypt(&n, Payload { msg: &ct, aad: b"" })
-                .map_err(|_| anyhow::anyhow!("decryption failed: peer doesn't share our group secret or the stream was tampered with"))?,
-        );
-        Ok(Some(postcard::from_bytes(&plain)?))
+        let plain = self
+            .cipher
+            .decrypt(&n, Payload { msg: &ct, aad: b"" })
+            .map_err(|_| anyhow::anyhow!("decryption failed: peer doesn't share our group secret or the stream was tampered with"))?;
+        Ok(Some(plain))
     }
 }
