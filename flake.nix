@@ -6,7 +6,8 @@
     # Rust toolchains with Android targets, for the app. Fetched as a tarball rather than
     # with github: so it doesn't count against the GitHub API rate limit.
     fenix = {
-      url = "https://github.com/nix-community/fenix/archive/main.tar.gz";
+      # A fixed commit: the tarball of a branch changes and breaks the lock.
+      url = "https://github.com/nix-community/fenix/archive/b04a181d94ed7167ae57a4b2eca5b6b0ca6aa091.tar.gz";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };

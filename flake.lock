@@ -11,11 +11,11 @@
         "lastModified": 1796940847,
         "narHash": "sha256-UX9yRMoKPvlbrUMaBx/QOCGiUvKzfy0JgxowDLZWY3A=",
         "type": "tarball",
-        "url": "https://github.com/nix-community/fenix/archive/main.tar.gz"
+        "url": "https://github.com/nix-community/fenix/archive/b04a181d94ed7167ae57a4b2eca5b6b0ca6aa091.tar.gz"
       },
       "original": {
         "type": "tarball",
-        "url": "https://github.com/nix-community/fenix/archive/main.tar.gz"
+        "url": "https://github.com/nix-community/fenix/archive/b04a181d94ed7167ae57a4b2eca5b6b0ca6aa091.tar.gz"
       }
     },
     "nixpkgs": {
