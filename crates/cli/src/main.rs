@@ -77,6 +77,48 @@ enum Cmd {
     },
     /// Show how to connect calendar and contacts apps.
     Dav,
+    /// Send files or folders to a device. They are sent as soon as it is connected, also
+    /// after restarts.
+    Send {
+        /// Device name or id.
+        device: String,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// Show file transfers.
+    Transfers {
+        /// Cancel a transfer (id from the listing).
+        #[arg(long)]
+        cancel: Option<String>,
+        /// Remove finished transfers from the list.
+        #[arg(long)]
+        clear: bool,
+        /// Keep showing progress until all transfers are finished.
+        #[arg(long, short)]
+        watch: bool,
+    },
+    /// List the services a device exposes for port forwarding.
+    Services {
+        /// Device name or id.
+        device: String,
+    },
+    /// Forward a local port to a service exposed by another device (until the daemon
+    /// stops; add `[[forward]]` to the configuration to keep it).
+    Forward {
+        /// Device name or id.
+        device: String,
+        /// Service name (see `irohmerge services <device>`).
+        service: String,
+        /// Port or address to listen on (default: a free port on 127.0.0.1).
+        #[arg(long, short, default_value = "0")]
+        listen: String,
+    },
+    /// List port forwards, or remove one.
+    Forwards {
+        /// Stop a forward (id from the listing).
+        #[arg(long)]
+        remove: Option<u64>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -185,6 +227,37 @@ fn print_peer(p: &irohmerge_core::node::PeerStatus) {
     }
 }
 
+fn device_names(reply: &Reply) -> std::collections::HashMap<String, String> {
+    match reply {
+        Reply::Status(s) => s.peers.iter().map(|p| (p.id.clone(), p.name.clone())).collect(),
+        _ => Default::default(),
+    }
+}
+
+fn print_transfer(t: &irohmerge_core::net::files::TransferInfo, names: &std::collections::HashMap<String, String>) {
+    use irohmerge_core::net::files::{Direction, TransferState};
+    let device = names.get(&t.device).cloned().unwrap_or_else(|| t.device.clone());
+    let dir = match t.direction {
+        Direction::Send => format!("to {device}"),
+        Direction::Receive => format!("from {device}"),
+    };
+    let pct = if t.size == 0 { 100 } else { t.transferred * 100 / t.size };
+    let state = match t.state {
+        TransferState::Queued => "waiting".to_owned(),
+        TransferState::Active => format!("{pct}% of {}", bytes(t.size)),
+        TransferState::Done => format!("done, {}", bytes(t.size)),
+        TransferState::Failed => "failed".into(),
+        TransferState::Cancelled => "cancelled".into(),
+    };
+    println!("{}  {} {dir}: {state}", &t.id[..8.min(t.id.len())], t.name);
+    if let Some(e) = &t.error {
+        println!("          {e}");
+    }
+    if let (Direction::Receive, TransferState::Done, Some(p)) = (t.direction, t.state, &t.path) {
+        println!("          saved as {p}");
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     if let Err(e) = run(Cli::parse()).await {
@@ -201,7 +274,8 @@ async fn run(cli: Cli) -> Result<()> {
     };
     match cli.cmd {
         Cmd::Status | Cmd::Devices => {
-            let Reply::Status(s) = req(Request::Status).await? else { bail!("unexpected reply") };
+            let Reply::Overview(o) = req(Request::Overview).await? else { bail!("unexpected reply") };
+            let s = &o.status;
             println!("This device: {} ({})", s.device_name, s.device_id);
             println!(
                 "Password vault: {}",
@@ -220,6 +294,25 @@ async fn run(cli: Cli) -> Result<()> {
                 for p in s.peers.iter().filter(|p| !p.removed) {
                     print_peer(p);
                 }
+            }
+            println!();
+            match &o.files_dir {
+                Some(d) => println!("Received files go to {d}"),
+                None => println!("Receiving files is turned off"),
+            }
+            if !o.exposed.is_empty() {
+                let e: Vec<String> = o.exposed.iter().map(|(k, v)| format!("{k} ({v})")).collect();
+                println!("Exposed services: {}", e.join(", "));
+            }
+            let active = o.transfers.iter().filter(|t| !t.state.finished()).count();
+            if active > 0 {
+                println!("{active} file transfer(s) in progress or waiting (irohmerge transfers)");
+            }
+            if !o.forwards.is_empty() {
+                println!("{} port forward(s) (irohmerge forwards)", o.forwards.len());
+            }
+            for w in &o.warnings {
+                println!("Warning: {w}");
             }
         }
         Cmd::Id { light_terminal } => {
@@ -338,6 +431,77 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             println!("\nDelete with `irohmerge history <entry> --delete <id>...` or `--delete-all`.");
+        }
+        Cmd::Send { device, paths } => {
+            let paths = paths
+                .iter()
+                .map(|p| std::fs::canonicalize(p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display())))
+                .collect::<Result<Vec<_>>>()?;
+            let Reply::Queued { count } = req(Request::SendFiles { device: device.clone(), paths, delete_after: false }).await? else {
+                bail!("unexpected reply")
+            };
+            println!("Queued {count} file{} for {device}. See progress with `irohmerge transfers -w`.", if count == 1 { "" } else { "s" });
+        }
+        Cmd::Transfers { cancel, clear, watch } => {
+            if let Some(id) = cancel {
+                req(Request::CancelTransfer { id }).await?;
+                println!("Cancelled.");
+                return Ok(());
+            }
+            if clear {
+                req(Request::ClearTransfers).await?;
+            }
+            let names = device_names(&req(Request::Status).await?);
+            loop {
+                let Reply::Transfers { items } = req(Request::Transfers).await? else { bail!("unexpected reply") };
+                if items.is_empty() {
+                    println!("No transfers.");
+                }
+                for t in &items {
+                    print_transfer(t, &names);
+                }
+                let busy = items.iter().any(|t| !t.state.finished());
+                if !watch || !busy {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                println!();
+            }
+        }
+        Cmd::Services { device } => {
+            let Reply::Services { names } = req(Request::Services { device: device.clone() }).await? else { bail!("unexpected reply") };
+            if names.is_empty() {
+                println!("{device} exposes no services (see [expose] in its configuration).");
+            }
+            for n in names {
+                println!("{n}");
+            }
+        }
+        Cmd::Forward { device, service, listen } => {
+            let Reply::Forward(f) = req(Request::AddForward { device: device.clone(), service: service.clone(), listen }).await? else {
+                bail!("unexpected reply")
+            };
+            println!("Forwarding {} to {service} on {device} (id {}).", f.listen, f.id);
+        }
+        Cmd::Forwards { remove } => {
+            if let Some(id) = remove {
+                req(Request::RemoveForward { id }).await?;
+                println!("Stopped.");
+                return Ok(());
+            }
+            let names = device_names(&req(Request::Status).await?);
+            let Reply::Forwards { items } = req(Request::Forwards).await? else { bail!("unexpected reply") };
+            if items.is_empty() {
+                println!("No port forwards.");
+            }
+            for f in items {
+                let device = names.get(&f.device).cloned().unwrap_or(f.device.clone());
+                let kind = if f.persistent { "" } else { ", until the daemon stops" };
+                println!("{:>3}  {} -> {} on {device}  ({} open, {} total{kind})", f.id, f.listen, f.service, f.connections, f.total);
+                if let Some(e) = f.error {
+                    println!("     last error: {e}");
+                }
+            }
         }
         Cmd::Dav => {
             let Reply::Dav(d) = req(Request::DavInfo).await? else { bail!("unexpected reply") };
