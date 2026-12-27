@@ -125,6 +125,66 @@ fn time(ms: i64) -> String {
         .unwrap_or_else(|| "?".into())
 }
 
+/// "3 min ago", "2 h ago", or a date.
+fn ago(ms: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let secs = now.saturating_sub(ms) / 1000;
+    match secs {
+        0..60 => "just now".into(),
+        60..3600 => format!("{} min ago", secs / 60),
+        3600..86400 => format!("{} h ago", secs / 3600),
+        _ => time(ms as i64),
+    }
+}
+
+fn bytes(n: u64) -> String {
+    match n {
+        0..1024 => format!("{n} B"),
+        1024..1_048_576 => format!("{:.1} KiB", n as f64 / 1024.0),
+        1_048_576..1_073_741_824 => format!("{:.1} MiB", n as f64 / 1_048_576.0),
+        _ => format!("{:.2} GiB", n as f64 / 1_073_741_824.0),
+    }
+}
+
+fn print_peer(p: &irohmerge_core::node::PeerStatus) {
+    use irohmerge_core::node::PathKind;
+    let state = match (&p.connection, &p.sync) {
+        (Some(c), _) if c.kind == PathKind::Direct => "connected directly",
+        (Some(_), _) => "connected via relay",
+        (None, _) if p.connected => "connected",
+        _ => "offline",
+    };
+    println!("  {} [{state}]\n    {}", p.name, p.id);
+    if let Some(c) = &p.connection {
+        let via = match c.kind {
+            PathKind::Direct => format!("address {}", c.remote),
+            PathKind::Relay => format!("relay {} (no direct path found yet)", c.remote),
+        };
+        println!("    {via}, round trip {} ms, since {}", c.rtt_ms, ago(c.since));
+        println!("    traffic: {} sent, {} received", bytes(c.sent_bytes), bytes(c.received_bytes));
+    }
+    match &p.sync {
+        Some(s) if s.in_sync => println!("    sync: up to date"),
+        Some(s) if s.pending_docs > 0 => println!("    sync: syncing ({} items)", s.pending_docs),
+        Some(_) => println!("    sync: comparing"),
+        None => {
+            if let Some(t) = p.last_seen {
+                println!("    last seen {}", ago(t));
+            }
+        }
+    }
+    if let (Some(t), false) = (p.last_synced, p.sync.as_ref().is_some_and(|s| s.in_sync)) {
+        println!("    last fully synced {}", ago(t));
+    }
+    if let Some(c) = &p.collections {
+        let c: Vec<String> = c.iter().map(|c| c.to_string()).collect();
+        println!("    carries: {}", c.join(", "));
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     if let Err(e) = run(Cli::parse()).await {
@@ -158,17 +218,7 @@ async fn run(cli: Cli) -> Result<()> {
             } else {
                 println!("\nDevices:");
                 for p in s.peers.iter().filter(|p| !p.removed) {
-                    let state = match (p.connected, p.direct) {
-                        (true, Some(true)) => "connected directly",
-                        (true, Some(false)) => "connected via relay",
-                        (true, None) => "connected",
-                        (false, _) => "offline",
-                    };
-                    println!("  {} [{state}]\n    {}", p.name, p.id);
-                    if let Some(c) = &p.collections {
-                        let c: Vec<String> = c.iter().map(|c| c.to_string()).collect();
-                        println!("    carries: {}", c.join(", "));
-                    }
+                    print_peer(p);
                 }
             }
         }
