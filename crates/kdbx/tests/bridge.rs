@@ -194,3 +194,56 @@ fn creates_file_and_carries_remote_items() {
     assert!(d.store.exists(Collection::Passwords, &id).unwrap());
     assert!(!d.pw.read(&id).unwrap().unwrap().deleted);
 }
+
+/// One-off import of another database and export to a new one, without bridging either.
+#[test]
+fn import_and_export_files() {
+    let d = dev();
+    let other = d._dir.path().join("Old.kdbx");
+    let mut db = cheap_db();
+    let eid = EntryId::new();
+    {
+        let mut root = db.root_mut();
+        let mut g = root.add_group();
+        g.name = "Mail".into();
+        let mut e = g.add_entry_with_id(eid).unwrap();
+        e.set_unprotected("Title", "Mailbox");
+        e.set_protected("Password", "old");
+        e.times.last_modification = Some(chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap().naive_utc());
+    }
+    keepassxc_edit(&mut db, eid, "Password", "new", 10);
+    let other_key = DatabaseKey::new().with_password("other pass");
+    let mut buf = Vec::new();
+    db.save(&mut buf, other_key).unwrap();
+    std::fs::write(&other, buf).unwrap();
+
+    assert!(irohmerge_kdbx::import_file(d.pw.clone(), d.store.clone(), &other, "wrong", None).is_err());
+    let r = irohmerge_kdbx::import_file(d.pw.clone(), d.store.clone(), &other, "other pass", None).unwrap();
+    assert_eq!(r.added, 3, "root, group and entry: {r:?}");
+    let doc = DocId(*eid.uuid().as_bytes());
+    assert_eq!(field(&d, &doc, passwords::FIELD_PASSWORD).as_deref(), Some("new"));
+    assert_eq!(d.pw.read(&doc).unwrap().unwrap().history.len(), 1);
+    // Again: nothing new. The imported file isn't touched.
+    let before = std::fs::read(&other).unwrap();
+    let r = irohmerge_kdbx::import_file(d.pw.clone(), d.store.clone(), &other, "other pass", None).unwrap();
+    assert_eq!((r.added, r.merged), (0, 0), "{r:?}");
+    assert_eq!(std::fs::read(&other).unwrap(), before);
+
+    // Export with a new password; KeePass opens it with entry and history.
+    let out = d._dir.path().join("Export.kdbx");
+    assert!(irohmerge_kdbx::export_file(d.pw.clone(), d.store.clone(), &out, "", None).is_err());
+    assert_eq!(irohmerge_kdbx::export_file(d.pw.clone(), d.store.clone(), &out, "export pass", None).unwrap(), 1);
+    let exported = Database::open(&mut std::fs::File::open(&out).unwrap(), DatabaseKey::new().with_password("export pass")).unwrap();
+    let e = exported.entry(eid).unwrap();
+    assert_eq!(e.get("Password"), Some("new"));
+    assert_eq!(e.history.as_ref().map(|h| h.get_entries().len()), Some(1));
+    assert!(exported.iter_all_groups().any(|g| g.name == "Mail"));
+
+    // And imports into another vault.
+    let d2 = dev();
+    let r = irohmerge_kdbx::import_file(d2.pw.clone(), d2.store.clone(), &out, "export pass", None).unwrap();
+    assert!(r.added >= 2, "{r:?}");
+    assert_eq!(field(&d2, &doc, passwords::FIELD_PASSWORD).as_deref(), Some("new"));
+    // The vault's bridged file was never involved.
+    assert!(!d.path.exists());
+}

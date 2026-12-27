@@ -96,6 +96,84 @@ pub struct KdbxBridge {
     store: Arc<Store>,
     path: PathBuf,
     keyfile: Option<PathBuf>,
+    /// The file's master password, for one-off imports and exports (the bridged file's
+    /// password is kept in the vault).
+    password: Option<Zeroizing<String>>,
+}
+
+/// What a one-off import did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportReport {
+    /// Entries and groups that weren't in the vault.
+    pub added: usize,
+    /// Entries already in the vault (same UUID) that got missing fields or history.
+    pub merged: usize,
+    pub unchanged: usize,
+    /// Entries deleted in the vault, which the import doesn't bring back.
+    pub skipped_deleted: usize,
+}
+
+/// Import another KeePass database into the vault, without bridging it. Entries keep their
+/// UUIDs, so importing the same (or a synced copy of the) database again doesn't duplicate
+/// anything: for entries already in the vault, its values win and only missing fields and
+/// history entries are added. Requires the vault to be unlocked.
+pub fn import_file(
+    pw: Arc<Passwords>,
+    store: Arc<Store>,
+    path: &Path,
+    password: &str,
+    keyfile: Option<PathBuf>,
+) -> Result<ImportReport> {
+    if !pw.vault().is_unlocked() {
+        bail!("the password vault is locked");
+    }
+    let b = KdbxBridge { pw, store, path: path.to_owned(), keyfile, password: Some(Zeroizing::new(password.to_owned())) };
+    let db = b.open()?.with_context(|| format!("{} doesn't exist", path.display()))?;
+    let key = b.mac_key()?;
+    let mut report = ImportReport::default();
+    for snap in snapshot(&db) {
+        let current = b.pw.read(&snap.id)?;
+        match &current {
+            Some(c) if c.deleted => report.skipped_deleted += 1,
+            Some(_) => {
+                if b.import_item(&key, &snap, None)? {
+                    report.merged += 1;
+                } else {
+                    report.unchanged += 1;
+                }
+            }
+            None => {
+                b.import_item(&key, &snap, None)?;
+                report.added += 1;
+            }
+        }
+    }
+    info!(?report, file = %path.display(), "imported kdbx file");
+    Ok(report)
+}
+
+/// Write all passwords (with history) to a new KeePass database protected by `password`
+/// (and/or a key file). Returns the number of entries. Requires the vault to be unlocked.
+pub fn export_file(
+    pw: Arc<Passwords>,
+    store: Arc<Store>,
+    path: &Path,
+    password: &str,
+    keyfile: Option<PathBuf>,
+) -> Result<usize> {
+    if !pw.vault().is_unlocked() {
+        bail!("the password vault is locked");
+    }
+    if password.is_empty() && keyfile.is_none() {
+        bail!("set a password (or a key file) for the exported file");
+    }
+    let b = KdbxBridge { pw, store, path: path.to_owned(), keyfile, password: Some(Zeroizing::new(password.to_owned())) };
+    let mut db = KdbxBridge::new_database();
+    b.export(&mut db, &mut HashMap::new())?;
+    b.save(&db)?;
+    let n = snapshot(&db).iter().filter(|s| s.kind == ItemKind::Entry).count();
+    info!(entries = n, file = %path.display(), "exported passwords");
+    Ok(n)
 }
 
 // ---- conversions ----
@@ -245,7 +323,7 @@ fn snapshot(db: &Database) -> Vec<Snap> {
 
 impl KdbxBridge {
     pub fn new(pw: Arc<Passwords>, store: Arc<Store>, path: impl Into<PathBuf>, keyfile: Option<PathBuf>) -> Self {
-        KdbxBridge { pw, store, path: path.into(), keyfile }
+        KdbxBridge { pw, store, path: path.into(), keyfile, password: None }
     }
 
     pub fn path(&self) -> &Path {
@@ -253,11 +331,17 @@ impl KdbxBridge {
     }
 
     fn key(&self) -> Result<DatabaseKey> {
-        let vault = self.pw.vault();
-        let password = vault
-            .load_secret(PASSWORD_SECRET)?
-            .context("no kdbx password set (run `irohmerge passwords kdbx-password`)")?;
-        let password = Zeroizing::new(String::from_utf8(password.to_vec()).context("kdbx password is not UTF-8")?);
+        let password = match &self.password {
+            Some(p) => p.clone(),
+            None => {
+                let password = self
+                    .pw
+                    .vault()
+                    .load_secret(PASSWORD_SECRET)?
+                    .context("no kdbx password set (run `irohmerge passwords kdbx-password`)")?;
+                Zeroizing::new(String::from_utf8(password.to_vec()).context("kdbx password is not UTF-8")?)
+            }
+        };
         let mut key = DatabaseKey::new();
         if !password.is_empty() {
             key = key.with_password(&password);
