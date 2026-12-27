@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -262,11 +264,11 @@ rust.Settings _withForwards(rust.Settings s, List<rust.ForwardConfig> forwards) 
       forwards: forwards,
     );
 
-/// Ask which device, unless there is only one.
-Future<rust.PeerView?> _chooseDevice(BuildContext context, String title) async {
+/// Ask which device, unless there is only one (and [alwaysAsk] isn't set).
+Future<rust.PeerView?> _chooseDevice(BuildContext context, String title, {bool alwaysAsk = false}) async {
   final peers = AppScope.of(context).status?.peers ?? [];
   if (peers.isEmpty) return null;
-  if (peers.length == 1) return peers.first;
+  if (peers.length == 1 && !alwaysAsk) return peers.first;
   return showDialog<rust.PeerView>(
     context: context,
     builder: (context) => SimpleDialog(
@@ -288,8 +290,17 @@ Future<rust.PeerView?> _chooseDevice(BuildContext context, String title) async {
 
 /// Pick files (unless given) and queue them for a device (asks which one if not given).
 Future<void> sendFilesFlow(BuildContext context, {rust.PeerView? device, PickedFiles? files}) async {
-  device ??= await _chooseDevice(context, files == null ? 'Send files to' : 'Send ${_count(files)} to');
-  if (device == null || !context.mounted) return;
+  // Files handed over by another app are only sent once the user picked the device.
+  device ??= await _chooseDevice(context, files == null ? 'Send files to' : 'Send ${_count(files)} to',
+      alwaysAsk: files != null);
+  if (device == null || !context.mounted) {
+    for (final t in files?.temporary ?? const <String>[]) {
+      try {
+        File(t).deleteSync();
+      } catch (_) {}
+    }
+    return;
+  }
   try {
     final picked = files ?? await pickFilesToSend();
     if (picked.isEmpty) return;

@@ -52,6 +52,13 @@ class MainActivity : FlutterActivity() {
         thread(name = "irohmerge-share") {
             val copies = mutableListOf<String>()
             for (uri in uris) {
+                // Only content shared by another app. A file:// URI would be read with this
+                // app's own permissions, which would let any app send irohmerge's private
+                // files (keys, database) to a paired device.
+                if (uri.scheme != "content") {
+                    Log.w("irohmerge", "ignoring shared $uri: not a content URI")
+                    continue
+                }
                 try {
                     copies.add(copyShared(uri))
                 } catch (e: Exception) {
@@ -130,8 +137,14 @@ class MainActivity : FlutterActivity() {
                     val apply = {
                         // Removing synced data can take a moment; keep it off the UI thread.
                         thread {
-                            Accounts.setEnabled(this, kind, enabled)
-                            runOnUiThread { result.success(Accounts.isEnabled(this, kind)) }
+                            try {
+                                Accounts.setEnabled(this, kind, enabled)
+                                runOnUiThread { result.success(Accounts.isEnabled(this, kind)) }
+                            } catch (e: Exception) {
+                                // E.g. the contacts/calendar permission was revoked meanwhile.
+                                Log.w("irohmerge", "changing $kind sync", e)
+                                runOnUiThread { result.error("sync", e.message ?: e.toString(), null) }
+                            }
                         }
                     }
                     if (!enabled) {
