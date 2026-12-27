@@ -39,6 +39,9 @@ const META_KEY: &str = "params";
 const KEYS_TABLE: &str = "vault-keys";
 const SECRETS_TABLE: &str = "vault-secrets";
 const WRAP_AAD: &[u8] = b"irohmerge v1 vault key";
+/// A known value sealed with the vault key, to verify a raw key (see `unlock_with_key`).
+const CHECK_KEY: &str = "check";
+const CHECK_AAD: &[u8] = b"irohmerge v1 vault key check";
 
 /// Identifier of a value key.
 pub type KeyId = [u8; 16];
@@ -131,7 +134,11 @@ impl Vault {
         let params = VaultParams { kdf, wrapped_key };
         self.store
             .kv_put(META_TABLE, META_KEY, &postcard::to_stdvec(&params)?)?;
-        Ok(())
+        self.write_check(vault_key)
+    }
+
+    fn write_check(&self, vault_key: &SecretKey32) -> Result<()> {
+        self.store.kv_put(META_TABLE, CHECK_KEY, &crypto::seal(vault_key, CHECK_AAD, CHECK_AAD))
     }
 
     fn params(&self) -> Result<VaultParams> {
@@ -152,18 +159,34 @@ impl Vault {
 
     pub fn unlock(&self, passphrase: &[u8]) -> Result<()> {
         let key = self.unwrap_key(passphrase)?;
+        if self.store.kv_get(META_TABLE, CHECK_KEY)?.is_none() {
+            // Vaults made before the check existed.
+            self.write_check(&key)?;
+        }
         *self.key.write().unwrap() = Some(key);
         Ok(())
     }
 
-    /// Unlock with the raw vault key, as remembered in an OS keystore.
+    /// Unlock with the raw vault key, as remembered in an OS keystore. The key must be
+    /// verifiably this vault's: a stale key would otherwise seal new secrets that the real
+    /// key can't open.
     pub fn unlock_with_key(&self, key: SecretKey32) -> Result<()> {
-        // Verify it by trying to decrypt any stored key record.
-        if let Some((k, v)) = self.store.kv_scan(KEYS_TABLE, "")?.into_iter().next() {
-            let rec: KeyRecord = postcard::from_bytes(&v)?;
-            if let KeyRecord::Live(sealed) | KeyRecord::Tombstone(Some(sealed)) = rec {
-                crypto::open(&key, k.as_bytes(), &sealed).map_err(|_| VaultError::WrongPassphrase)?;
-            }
+        self.params()?;
+        if let Some(check) = self.store.kv_get(META_TABLE, CHECK_KEY)? {
+            crypto::open(&key, CHECK_AAD, &check).map_err(|_| VaultError::WrongPassphrase)?;
+        } else {
+            // Older vaults: verify against a stored key record instead.
+            let sealed = self.store.kv_scan(KEYS_TABLE, "")?.into_iter().find_map(|(k, v)| {
+                match postcard::from_bytes::<KeyRecord>(&v) {
+                    Ok(KeyRecord::Live(sealed) | KeyRecord::Tombstone(Some(sealed))) => Some((k, sealed)),
+                    _ => None,
+                }
+            });
+            let Some((k, sealed)) = sealed else {
+                bail!("can't verify the remembered vault key; unlock with the passphrase once");
+            };
+            crypto::open(&key, k.as_bytes(), &sealed).map_err(|_| VaultError::WrongPassphrase)?;
+            self.write_check(&key)?;
         }
         *self.key.write().unwrap() = Some(key);
         Ok(())
@@ -392,6 +415,21 @@ mod tests {
         v.lock();
         assert!(v.unlock(b"pw").is_err());
         v.unlock(b"new").unwrap();
+    }
+
+    #[test]
+    fn a_wrong_key_never_unlocks_an_empty_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = test_vault(mkstore(&dir, "a"));
+        let real = v.export_key().unwrap();
+        v.lock();
+        // No key records yet: the check value still catches a stale key.
+        assert!(v.unlock_with_key(SecretKey32::random()).is_err());
+        assert!(!v.is_unlocked());
+        v.unlock_with_key(real).unwrap();
+        // An uninitialized vault can't be unlocked with any key.
+        let w = Vault::new(mkstore(&dir, "b"));
+        assert!(w.unlock_with_key(SecretKey32::random()).is_err());
     }
 
     #[test]
