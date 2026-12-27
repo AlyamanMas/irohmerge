@@ -47,10 +47,13 @@ object Native {
         // Unlock the password vault with a remembered key, if any.
         VaultKeyStore.load(context)?.let { key ->
             try {
-                invoke("unlockWithKey", JSONObject().put("key", key))
+                if (obj("unlockWithKey", JSONObject().put("key", key))?.optBoolean("wrongKey") == true) {
+                    // The vault was reset or set up again; drop the stale key.
+                    VaultKeyStore.forget(context)
+                }
             } catch (e: RustException) {
-                // The vault was reset or the passphrase changed; drop the stale key.
-                VaultKeyStore.forget(context)
+                // Something passing (e.g. the node restarting): keep the key, try next time.
+                android.util.Log.w("irohmerge", "unlocking with the remembered key: ${e.message}")
             }
         }
     }

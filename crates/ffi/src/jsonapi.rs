@@ -66,8 +66,24 @@ pub fn dispatch(method: &str, args: Value) -> Result<Value> {
                     .collect::<Result<Vec<u8>>>()?,
             );
             let key = irohmerge_core::crypto::SecretKey32::from_slice(&bytes).context("invalid key")?;
-            runtime::app()?.node.unlock_with_key(key)?;
-            Value::Null
+            // `wrongKey` only when the key is definitely not this vault's, so the caller
+            // forgets it then and not after a passing error (e.g. while restarting).
+            let app = runtime::app()?;
+            if app.node.vault().is_unlocked() {
+                json!({ "wrongKey": false })
+            } else {
+                match app.node.unlock_with_key(key) {
+                    Ok(()) => json!({ "wrongKey": false }),
+                    Err(e)
+                        if e.chain().any(|c| {
+                            matches!(c.downcast_ref(), Some(irohmerge_core::vault::VaultError::WrongPassphrase))
+                        }) =>
+                    {
+                        json!({ "wrongKey": true })
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         }
         "davBooks" => {
             let app = runtime::app()?;

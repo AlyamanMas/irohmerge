@@ -39,8 +39,9 @@ class AppState extends ChangeNotifier {
       if (key != null) {
         try {
           rust.vaultUnlockWithKey(key: key);
-        } catch (_) {
-          await Glue.forgetKey();
+        } catch (e) {
+          // Only a key that isn't this vault's is dropped, not one that hit a passing error.
+          if (e.toString().contains('wrong passphrase')) await Glue.forgetKey();
         }
       }
       startError = null;
