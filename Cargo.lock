@@ -2101,6 +2101,7 @@ dependencies = [
  "iroh",
  "irohmerge-app",
  "irohmerge-core",
+ "irohmerge-ipc",
  "jni 0.22.4",
  "serde",
  "serde_json",
@@ -2177,6 +2178,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "toml_edit",
  "tracing",
  "tracing-subscriber",
 ]
@@ -4295,6 +4297,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

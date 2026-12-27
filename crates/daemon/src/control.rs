@@ -1,11 +1,10 @@
-//! The control socket: answers requests from the `irohmerge` CLI.
+//! The control socket: answers requests from the `irohmerge` CLI and the desktop app.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use irohmerge_app::App;
-use irohmerge_core::ids::parse_device_id;
+use irohmerge_app::host::Host;
 use irohmerge_ipc::{Reply, Request};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -31,7 +30,7 @@ pub fn bind(socket: &Path) -> Result<UnixListener> {
     Ok(l)
 }
 
-pub async fn serve(app: Arc<App>, listener: UnixListener) {
+pub async fn serve(host: Arc<Host>, listener: UnixListener) {
     loop {
         let (stream, _) = match listener.accept().await {
             Ok(s) => s,
@@ -40,7 +39,7 @@ pub async fn serve(app: Arc<App>, listener: UnixListener) {
                 continue;
             }
         };
-        let app = app.clone();
+        let host = host.clone();
         tokio::spawn(async move {
             let (r, mut w) = stream.into_split();
             let mut line = String::new();
@@ -50,7 +49,9 @@ pub async fn serve(app: Arc<App>, listener: UnixListener) {
             let reply = match serde_json::from_str::<Request>(&line) {
                 Ok(req) => {
                     debug!(?req, "control request");
-                    handle(&app, req).await.unwrap_or_else(|e| Reply::Error { message: format!("{e:#}") })
+                    irohmerge_ipc::handle(&host, req)
+                        .await
+                        .unwrap_or_else(|e| Reply::Error { message: format!("{e:#}") })
                 }
                 Err(e) => Reply::Error { message: format!("bad request: {e}") },
             };
@@ -60,50 +61,4 @@ pub async fn serve(app: Arc<App>, listener: UnixListener) {
             let _ = w.write_all(out.as_bytes()).await;
         });
     }
-}
-
-async fn handle(app: &App, req: Request) -> Result<Reply> {
-    let node = &app.node;
-    Ok(match req {
-        Request::Status => Reply::Status(node.status()?),
-        Request::Invite => Reply::Invite(node.invite()),
-        Request::Join { code, force } => Reply::Joined { inviter: node.join(&code, force).await? },
-        Request::RemoveDevice { id } => {
-            node.remove_device(&parse_device_id(&id)?)?;
-            Reply::Ok
-        }
-        Request::SyncNow => {
-            node.sync_now();
-            Reply::Ok
-        }
-        Request::VaultInit { passphrase } => {
-            node.init_vault(passphrase.0.as_bytes().to_vec().into()).await?;
-            Reply::Ok
-        }
-        Request::Unlock { passphrase, remember } => {
-            app.unlock(passphrase.0.as_bytes().to_vec().into(), remember).await?;
-            Reply::Ok
-        }
-        Request::Lock => {
-            node.lock();
-            Reply::Ok
-        }
-        Request::Forget => {
-            app.forget()?;
-            Reply::Ok
-        }
-        Request::ChangePassphrase { old, new } => {
-            node.change_passphrase(old.0.as_bytes().to_vec().into(), new.0.as_bytes().to_vec().into())
-                .await?;
-            Reply::Ok
-        }
-        Request::SetKdbxPassword { password } => {
-            app.set_kdbx_password(password.0.as_bytes()).await?;
-            Reply::Ok
-        }
-        Request::ListPasswords => Reply::Passwords { items: app.list_passwords()? },
-        Request::History { entry, reveal } => Reply::History(app.history(&entry, reveal)?),
-        Request::DeleteHistory { entry, ids } => Reply::Deleted { count: app.delete_history(&entry, ids.as_deref())? },
-        Request::DavInfo => Reply::Dav(app.dav_info()),
-    })
 }
