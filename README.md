@@ -1,6 +1,7 @@
 # irohmerge
 
 Peer-to-peer sync for passwords, notes, contacts and calendars, without a cloud service.
+It also sends files between your devices and forwards ports to services on them.
 
 Every device keeps a full copy of your data as [Automerge](https://automerge.org) CRDT
 documents and syncs directly with your other devices over [iroh](https://iroh.computer).
@@ -25,6 +26,9 @@ irohmerge has no UI for the data itself. It plugs into the apps you already use:
 | Notes folder, kdbx bridge, CalDAV/CardDAV | working; kdbx also tested against `keepassxc-cli` |
 | Linux daemon, CLI, Nix package, NixOS module | working; two-VM NixOS test |
 | Android app | working; tested in an emulator against the Linux daemon: pairing, notes, contacts and calendars both ways (including concurrent edits), KeePass file and password history |
+| File transfer, port forwarding, connection details | working; end-to-end tests, and a two-VM NixOS test; tested on Android in the emulator (also "Share → irohmerge") |
+| Import/export (KeePass, vCard, iCalendar) | working; tests, and tested in the emulator |
+| Linux desktop app | working; a front end for the daemon |
 | Windows app | builds the same code; not built or tested yet (needs Windows) |
 
 ## Quick start (Linux)
@@ -48,22 +52,41 @@ irohmerge unlock                   # after restarts (or `--remember`, see below)
 
 # Calendars and contacts: connect your apps to the local server
 irohmerge dav
+
+# Files: queued until the device is online, saved in its ~/Downloads/irohmerge
+irohmerge send phone photo.jpg some-folder/
+irohmerge transfers -w
+
+# Ports: reach a service another device exposes (see [expose] below)
+irohmerge services laptop
+irohmerge forward laptop ssh --listen 2222     # then: ssh -p 2222 localhost
 ```
 
-## Android and Windows app
+`irohmerge status` shows each device's connection: direct or through a relay (when no
+direct path through the NATs was found), its address, round-trip time and traffic, whether
+everything is in sync, and when an offline device was last seen and last fully synced.
+
+## Android, Linux and Windows app
 
 The Flutter app in `app/` (Material 3, using your wallpaper colours on Android 12+) runs the
-same Rust core in-process:
+same Rust core in-process on Android and Windows. On Linux it is a front end for the
+daemon, so sync keeps running when the window is closed; its settings page edits the
+daemon's `config.toml` (keeping comments), unless that file is managed elsewhere (the
+NixOS module), in which case it shows the settings read-only.
 
 - **Overview** of this device, connected devices and what is synced.
 - **Devices**: pair by showing a QR code + text code, by scanning a code (Android) or by
-  typing one; see this device's id; remove devices.
+  typing one; see this device's id; per device: direct or relayed connection, address,
+  round trip, traffic, sync progress, last seen; send files, forward a port; remove devices.
+- **Transfers**: send files (on Android also with "Share → irohmerge" from any app),
+  progress, cancel; port forwards; the services this device exposes.
 - **Passwords**: set up / unlock / lock the vault ("stay unlocked" keeps the key in the
   Android Keystore or the Windows credential store), the KeePass file password, and every
   entry's history, where versions can be deleted.
 - **Settings**: device name, which collections this device syncs, the notes folder and
-  KeePass file, relays (public / your own / none), LAN discovery, the local CalDAV/CardDAV
-  server, and on Android whether contacts and calendars appear in the phone's own apps.
+  KeePass file, receiving files and where, exposed services and port forwards, relays
+  (public / your own / none), LAN discovery, the local CalDAV/CardDAV server, and on
+  Android whether contacts and calendars appear in the phone's own apps.
 
 On Android a foreground service keeps sync running in the background and starts at boot.
 (It is declared as a "special use" service: Android limits ordinary data-sync services to six
@@ -81,7 +104,11 @@ nix develop .#android
 cd app
 flutter_rust_bridge_codegen generate   # after changing crates/ffi/src/api
 flutter build apk                       # builds the Rust library via cargo-ndk
+flutter build linux                     # the desktop app (builds the Rust library with cargo)
 ```
+
+With Nix, the desktop app is `nix run .#irohmerge-desktop`. It connects to the daemon's
+socket (`$IROHMERGE_SOCKET`, which the NixOS module sets, or the default location).
 
 To try the app in an emulator: `nix run .#android-emulator`, then
 `adb install app/build/app/outputs/flutter-apk/app-debug.apk`.
@@ -129,6 +156,20 @@ enable = true
 listen = "127.0.0.1:5232"
 username = "irohmerge"
 password_file = "..."                  # default: generated in data_dir
+
+[files]                                # files sent from other devices
+receive = true
+folder = "~/Downloads/irohmerge"       # the default
+notify = true                          # desktop notification (notify-send)
+
+[expose]                               # services other devices may forward ports to
+ssh = "127.0.0.1:22"
+web = "127.0.0.1:8080"
+
+[[forward]]                            # local ports forwarded to other devices' services
+device = "laptop"                      # name or id
+service = "ssh"
+listen = "127.0.0.1:2222"              # or just a port
 ```
 
 A self-hosted relay is the `iroh-relay` binary from the iroh project.
@@ -151,6 +192,7 @@ A self-hosted relay is the `iroh-relay` binary from the iroh project.
               notes.folder = "/home/alice/Notes";
               passwords.kdbx = "/home/alice/Passwords.kdbx";
             };
+            desktop = true;              # also install the desktop app
             # For an always-on peer that should unlock at boot:
             # vaultKeyCredential = "/etc/credstore.encrypted/irohmerge-vault-key";
           };
@@ -162,8 +204,8 @@ A self-hosted relay is the `iroh-relay` binary from the iroh project.
 ```
 
 `nix develop` gives a shell with the toolchain. `nix flake check` builds the package with
-all tests and runs a NixOS VM test in which two machines without internet pair with the CLI
-and sync notes and calendars.
+all tests and runs a NixOS VM test in which two machines without internet pair with the CLI,
+sync notes and calendars, send a file and forward a port.
 
 ## Pairing
 
@@ -180,6 +222,42 @@ the group.
 An always-on device (a Raspberry Pi, a small VPS) running the daemon is optional, but
 it makes sync faster when your other devices are rarely online at the same time, and it
 keeps an extra copy.
+
+## Import and export
+
+Nothing is locked in: every kind of data is in, or can be exported to, a standard format.
+
+| Data | Import | Export |
+|------|--------|--------|
+| Passwords | any KeePass `.kdbx` file (entries keep their UUIDs, so re-importing or importing a synced copy doesn't duplicate; entries already here keep their values and only gain missing fields and history) | a new `.kdbx` file with all entries, groups and history, protected by a password you choose. The bridged `.kdbx` file is always a full, current copy too. |
+| Contacts | `.vcf` files, e.g. a Google Contacts or phone export (contacts without a UID get one derived from their content, so importing twice doesn't duplicate) | one `.vcf` file |
+| Calendars | `.ics` files, e.g. a Google Calendar export (split into one object per event with the time zones it needs) | one `.ics` file with all events and tasks |
+| Notes | copy Markdown files into the notes folder | the notes folder is plain Markdown |
+
+```sh
+irohmerge import ~/Downloads/contacts.vcf
+irohmerge import ~/Old.kdbx                    # asks for its master password
+irohmerge export passwords ~/backup.kdbx        # asks for a new master password
+irohmerge export contacts ~/contacts.vcf
+irohmerge export calendars ~/calendar.ics
+```
+
+In the app: Settings → Import and export.
+
+## Files and port forwarding
+
+Files are sent directly between your devices, encrypted like sync. Sending to a device
+that is offline queues the files (also across restarts) until it connects. The receiving
+device saves them without asking, in its downloads folder (`irohmerge/` inside it), never
+overwriting existing files (`name (1).ext`), and shows a notification. Interrupted
+transfers resume, and every file's BLAKE3 hash is checked before it is saved. Folders are
+sent with their structure. Either side can cancel.
+
+Port forwarding works like `ssh -L`, but only to services the other device explicitly
+exposes by name (`[expose]`, or in the app's settings). A device can't be used to reach
+anything else on its network, so a paired device that gets compromised can't explore your
+LAN. Forwards in the configuration are kept; `irohmerge forward` adds one until the daemon
+stops. Only TCP is forwarded.
 
 ## Password history
 
@@ -205,7 +283,8 @@ kept as a history entry, so a changed password is never silently lost.
 - **Pairing.** The group secret is handed to a new device over a stream encrypted with the
   code's one-time token, and wrapped with an ML-KEM-768 shared secret. Device identities
   are Ed25519 keys, checked by TLS.
-- **Authorisation.** Devices only accept sync connections from group members.
+- **Authorisation.** Devices only accept connections (sync, files, forwarding) from group
+  members, checked again for every file and forwarded connection.
 - **Passwords at rest.** Every password field value is encrypted (XChaCha20-Poly1305) with
   its own random key. Keys are stored encrypted with a vault key that is wrapped with your
   passphrase (Argon2id, 64 MiB). While locked, a device neither reads nor syncs passwords.
@@ -240,18 +319,19 @@ crates/core    CRDT store (redb), password vault, data models, iroh node, sync, 
 crates/notes   Markdown folder <-> notes
 crates/kdbx    .kdbx file <-> passwords
 crates/dav     CalDAV/CardDAV server
-crates/ipc     daemon control protocol
+crates/ipc     control protocol of the daemon (also answered in-process by the apps)
 crates/app     runs a node with its adapters (shared by daemon and apps)
 crates/daemon  irohmerged (Linux)
 crates/cli     irohmerge (Linux)
 crates/ffi     bindings for the apps (flutter_rust_bridge, JNI)
-app/           Flutter app (Android, Windows), Kotlin service and sync adapters
-nix/           package, NixOS module and VM test, Android dev shell and emulator
+app/           Flutter app (Android, Linux, Windows), Kotlin service and sync adapters
+nix/           packages, NixOS module and VM test, app dev shell and emulator
 ```
 
 Each item (password entry, note, contact, event) is its own Automerge document. Peers
 compare per-document digests and reconcile differing documents with Automerge's sync
-protocol, then push changes live while connected.
+protocol, then push changes live while connected. Files and forwarded ports use their own
+ALPNs on separate connections, with one encrypted stream per file or TCP connection.
 
 ## License
 
