@@ -10,6 +10,7 @@ name = "irohmerged"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
 irohmerge-core = { path = "../core" }
 irohmerge-app = { path = "../app" }
 irohmerge-ipc = { path = "../ipc" }

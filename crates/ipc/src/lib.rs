@@ -125,12 +125,41 @@ pub enum Reply {
 #[cfg(unix)]
 pub use client::call;
 
-/// Default socket location: `$XDG_RUNTIME_DIR/irohmerge/irohmerged.sock`.
+/// Default socket location: `$XDG_RUNTIME_DIR/irohmerge/irohmerged.sock`, or a directory of
+/// this user's own in the temp dir (never a shared one) without `XDG_RUNTIME_DIR`.
 pub fn default_socket() -> PathBuf {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("irohmerge").join("irohmerged.sock")
+    let dir = match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(d) if !d.is_empty() => PathBuf::from(d).join("irohmerge"),
+        #[cfg(unix)]
+        _ => std::env::temp_dir().join(format!("irohmerge-{}", unsafe { libc::getuid() })),
+        #[cfg(not(unix))]
+        _ => std::env::temp_dir().join("irohmerge"),
+    };
+    dir.join("irohmerged.sock")
+}
+
+/// Refuse a socket that another user could have put there: the socket and its directory
+/// must belong to this user (or root), and the directory must not let others replace it.
+/// Passphrases are sent over this socket.
+#[cfg(unix)]
+pub fn check_socket(socket: &std::path::Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let me = unsafe { libc::getuid() };
+    let trusted = |uid: u32| uid == me || uid == 0;
+    if let Some(dir) = socket.parent().filter(|d| !d.as_os_str().is_empty())
+        && let Ok(d) = std::fs::metadata(dir)
+    {
+        let shared = d.mode() & 0o002 != 0 && d.mode() & 0o1000 == 0;
+        if !trusted(d.uid()) || shared {
+            anyhow::bail!("{} belongs to another user or anyone can write to it; refusing to use it for the irohmerge socket", dir.display());
+        }
+    }
+    if let Ok(m) = std::fs::symlink_metadata(socket)
+        && !trusted(m.uid())
+    {
+        anyhow::bail!("{} belongs to another user; refusing to use it", socket.display());
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -144,6 +173,7 @@ mod client {
 
 /// Send one request and wait for the reply.
 pub async fn call(socket: &Path, req: &Request) -> Result<Reply> {
+    super::check_socket(socket)?;
     let stream = tokio::net::UnixStream::connect(socket)
         .await
         .with_context(|| format!("can't connect to the daemon at {} (is irohmerged running?)", socket.display()))?;
@@ -162,4 +192,27 @@ pub async fn call(socket: &Path, req: &Request) -> Result<Reply> {
         r => Ok(r),
     }
 }
+}
+
+#[cfg(all(test, unix))]
+mod socket_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn sockets_in_directories_others_can_write_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("s.sock");
+        let mode = |m| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o700);
+        check_socket(&sock).unwrap();
+        mode(0o1777);
+        check_socket(&sock).unwrap();
+        mode(0o777);
+        assert!(check_socket(&sock).is_err());
+        mode(0o700);
+        // Never the shared temp dir itself.
+        assert!(default_socket().parent().unwrap() != std::env::temp_dir().join("irohmerge"));
+    }
 }

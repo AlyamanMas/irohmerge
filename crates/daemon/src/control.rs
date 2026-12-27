@@ -10,13 +10,16 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tracing::{debug, warn};
 
-/// Bind the socket in a directory only the current user can enter.
+/// Bind the socket, readable only by the current user. A missing directory is created
+/// private; an existing one is left as it is, but must be this user's.
 pub fn bind(socket: &Path) -> Result<UnixListener> {
-    if let Some(dir) = socket.parent() {
-        std::fs::create_dir_all(dir)?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    if let Some(dir) = socket.parent().filter(|d| !d.as_os_str().is_empty())
+        && !dir.exists()
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     }
+    irohmerge_ipc::check_socket(socket)?;
     if socket.exists() {
         // A stale socket from a previous run; refuse if a daemon is still listening.
         if std::os::unix::net::UnixStream::connect(socket).is_ok() {
@@ -24,7 +27,11 @@ pub fn bind(socket: &Path) -> Result<UnixListener> {
         }
         std::fs::remove_file(socket)?;
     }
-    let l = UnixListener::bind(socket).with_context(|| format!("binding {}", socket.display()))?;
+    // No window in which the new socket is accessible to others.
+    let old = unsafe { libc::umask(0o077) };
+    let l = UnixListener::bind(socket).with_context(|| format!("binding {}", socket.display()));
+    unsafe { libc::umask(old) };
+    let l = l?;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
     Ok(l)
