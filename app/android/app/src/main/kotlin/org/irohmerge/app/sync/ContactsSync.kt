@@ -57,10 +57,13 @@ object ContactsSync {
 
     private fun args(book: String) = JSONObject().put("kind", "contacts").put("book", book)
 
-    /** Book of a raw contact (not exposed by AndroidContact). */
-    private fun bookOf(provider: ContentProviderClient, ab: AndroidAddressBook<*, *>, id: Long): String =
+    /** Book of a raw contact (not exposed by AndroidContact); null for one made on the phone. */
+    private fun storedBook(provider: ContentProviderClient, ab: AndroidAddressBook<*, *>, id: Long): String? =
         provider.query(ab.syncAdapterURI(RawContacts.CONTENT_URI), arrayOf(COLUMN_BOOK), "${RawContacts._ID}=?", arrayOf(id.toString()), null)
-            ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: DEFAULT_BOOK
+            ?.use { if (it.moveToFirst()) it.getString(0) else null }
+
+    private fun bookOf(provider: ContentProviderClient, ab: AndroidAddressBook<*, *>, id: Long): String =
+        storedBook(provider, ab, id) ?: DEFAULT_BOOK
 
     private fun setMeta(provider: ContentProviderClient, ab: AndroidAddressBook<*, *>, id: Long, values: ContentValues) {
         provider.update(ab.syncAdapterURI(RawContacts.CONTENT_URI), values, "${RawContacts._ID}=?", arrayOf(id.toString()))
@@ -85,14 +88,22 @@ object ContactsSync {
             result.stats.numDeletes++
         }
 
-        // 2. Contacts added or changed on the phone.
-        for (c in ab.queryContacts("${RawContacts.DIRTY}=1", null)) {
+        val books = Native.array("davBooks", JSONObject().put("kind", "contacts"))
+        val bookIds = (0 until books.length()).map { books.getJSONObject(it).getString("id") }
+        // Contacts made on the phone go to the default book, or another if it was deleted.
+        val newBook = if (DEFAULT_BOOK in bookIds) DEFAULT_BOOK else bookIds.firstOrNull()
+
+        // 2. Contacts added or changed on the phone (deletions whose upload failed above
+        //    are retried next time, not uploaded as changes).
+        for (c in ab.queryContacts("${RawContacts.DIRTY}=1 AND ${RawContacts.DELETED}=0", null)) {
             val id = c.id ?: continue
             try {
                 val contact = c.getContact()
-                if (contact.uid == null) contact.uid = UUID.randomUUID().toString()
+                // Only new contacts get a UID: one that has none is known by its resource
+                // name, and a new UID would make it a different item.
+                if (contact.uid == null && c.fileName == null) contact.uid = UUID.randomUUID().toString()
                 val href = c.fileName ?: "${UUID.randomUUID()}.vcf"
-                val book = bookOf(provider, ab, id)
+                val book = storedBook(provider, ab, id) ?: newBook ?: continue
                 val vcard = StringWriter().also {
                     ContactWriter(contact, VCardVersion.V4_0, PRODID).writeVCard(it)
                 }.toString()
@@ -118,19 +129,21 @@ object ContactsSync {
 
         // 3. Changes from irohmerge. Contacts still dirty (their upload failed) are left
         //    alone and retried next time.
-        val dirty = ab.queryContacts("${RawContacts.DIRTY}=1", null).mapNotNull { it.fileName }.toSet()
-        val local = ab.queryContacts("${RawContacts.DIRTY}=0 AND ${RawContacts.DELETED}=0", null).associateBy { it.fileName }
-        val seen = HashSet<String>(dirty)
-        val books = Native.array("davBooks", JSONObject().put("kind", "contacts"))
-        for (b in 0 until books.length()) {
-            val book = books.getJSONObject(b).getString("id")
+        //    Resource names are only unique within a book, so contacts are keyed by both.
+        fun key(c: AndroidContact) = c.fileName?.let { href -> c.id?.let { bookOf(provider, ab, it) to href } }
+        val dirty = ab.queryContacts("${RawContacts.DIRTY}=1", null).mapNotNull { key(it) }.toSet()
+        val local = ab.queryContacts("${RawContacts.DIRTY}=0 AND ${RawContacts.DELETED}=0", null)
+            .mapNotNull { c -> key(c)?.let { it to c } }.toMap()
+        val seen = HashSet<Pair<String, String>>(dirty)
+        for (book in bookIds) {
             val items = Native.array("davItems", args(book))
             for (i in 0 until items.length()) {
                 val item = items.getJSONObject(i)
                 val href = item.getString("href")
                 val etag = item.getString("etag")
-                seen += href
-                val existing = local[href]
+                if (book to href in dirty) continue
+                seen += book to href
+                val existing = local[book to href]
                 if (existing != null && existing.eTag == etag) continue
                 try {
                     val got = Native.obj("davGet", args(book).put("href", href)) ?: continue
@@ -153,8 +166,8 @@ object ContactsSync {
             }
         }
         // Deleted elsewhere (and not changed here since).
-        for ((href, c) in local) {
-            if (href != null && href !in seen) {
+        for ((k, c) in local) {
+            if (k !in seen) {
                 c.delete()
                 result.stats.numDeletes++
             }

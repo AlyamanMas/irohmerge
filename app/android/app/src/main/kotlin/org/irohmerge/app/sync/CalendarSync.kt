@@ -113,9 +113,10 @@ object CalendarSync {
             }
         }
 
-        // 2. Events added or changed on the phone.
+        // 2. Events added or changed on the phone (deletions whose upload failed above are
+        //    retried next time, not uploaded as changes).
         val handler = AndroidEventHandler(account.name, DefaultProdIdGenerator(PRODID))
-        recurring.iterateEventAndExceptions("${Events.DIRTY}=1 AND ${Events.ORIGINAL_ID} IS NULL", null) { ee ->
+        recurring.iterateEventAndExceptions("${Events.DIRTY}=1 AND ${Events.DELETED}=0 AND ${Events.ORIGINAL_ID} IS NULL", null) { ee ->
             val id = ee.main.entityValues.getAsLong(Events._ID)
             try {
                 val href = ee.main.entityValues.getAsString(Events._SYNC_ID) ?: "${UUID.randomUUID()}.ics"
