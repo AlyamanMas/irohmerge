@@ -1,18 +1,22 @@
-//! The process-wide runtime: one tokio runtime and at most one running [`App`].
+//! The process-wide runtime and the backend the app talks to.
 //!
-//! On Android the app is started by a foreground service (through JNI) and used by the
-//! Flutter UI and the sync adapters; on Windows the Flutter app starts it itself. Both paths
-//! end up here, so they share the same running node.
+//! - On Android and Windows the app runs irohmerge in-process ([`Backend::Local`]). On
+//!   Android the node is started by a foreground service (through JNI) and used by the
+//!   Flutter UI and the sync adapters; both paths share the same [`Host`].
+//! - On Linux the app is a front end for the `irohmerged` daemon ([`Backend::Daemon`]),
+//!   which keeps syncing when the window is closed.
+//!
+//! Either way, the UI's operations are [`irohmerge_ipc::Request`]s.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
-use irohmerge_app::{App, AppConfig, DavConfig};
-use irohmerge_core::Collection;
-use irohmerge_core::node::RelayConfig;
-use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use irohmerge_app::App;
+use irohmerge_app::host::Host;
+use irohmerge_app::settings::JsonSettings;
+use irohmerge_ipc::{Reply, Request};
 
 pub static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
@@ -23,207 +27,112 @@ pub static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
         .expect("tokio runtime")
 });
 
-static APP: Mutex<Option<Arc<App>>> = Mutex::new(None);
-/// Serialises start/stop so concurrent callers don't start two nodes.
-static LIFECYCLE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// User-facing settings, stored as `settings.json` in the data directory.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Settings {
-    pub device_name: String,
-    /// "default", "disabled" or "custom".
-    pub relay_mode: String,
-    pub relay_urls: Vec<String>,
-    pub mdns: bool,
-    /// Fixed UDP port, 0 for random.
-    pub port: u16,
-    pub passwords: bool,
-    pub notes: bool,
-    pub contacts: bool,
-    pub calendars: bool,
-    pub notes_folder: Option<String>,
-    pub kdbx_path: Option<String>,
-    pub kdbx_keyfile: Option<String>,
-    pub dav_enabled: bool,
-    pub dav_port: u16,
+#[derive(Clone)]
+pub enum Backend {
+    /// In-process, with this data directory.
+    Local(Arc<Host>, PathBuf),
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Daemon(PathBuf),
 }
 
-impl Default for Settings {
-    fn default() -> Self {
-        Settings {
-            device_name: "device".into(),
-            relay_mode: "default".into(),
-            relay_urls: vec![],
-            mdns: true,
-            port: 0,
-            passwords: true,
-            notes: true,
-            contacts: true,
-            calendars: true,
-            notes_folder: None,
-            kdbx_path: None,
-            kdbx_keyfile: None,
-            dav_enabled: true,
-            dav_port: 5232,
-        }
-    }
+static BACKEND: Mutex<Option<Backend>> = Mutex::new(None);
+
+pub fn backend() -> Result<Backend> {
+    BACKEND.lock().unwrap().clone().context("irohmerge is not running")
 }
 
-impl Settings {
-    pub fn to_config(&self, data_dir: &Path) -> Result<AppConfig> {
-        let mut c = AppConfig::new(data_dir, self.device_name.clone());
-        c.relay = match self.relay_mode.as_str() {
-            "disabled" => RelayConfig::Disabled,
-            "custom" => {
-                let urls: Vec<String> = self.relay_urls.iter().map(|u| u.trim().to_owned()).filter(|u| !u.is_empty()).collect();
-                anyhow::ensure!(!urls.is_empty(), "add at least one relay URL or use the default relays");
-                RelayConfig::Custom(urls)
-            }
-            _ => RelayConfig::Default,
-        };
-        c.mdns = self.mdns;
-        c.port = (self.port != 0).then_some(self.port);
-        c.collections = [
-            (Collection::Passwords, self.passwords),
-            (Collection::Notes, self.notes),
-            (Collection::Contacts, self.contacts),
-            (Collection::Calendars, self.calendars),
-        ]
-        .into_iter()
-        .filter(|(_, on)| *on)
-        .map(|(c, _)| c)
-        .collect();
-        let path = |s: &Option<String>| s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from);
-        c.notes_folder = path(&self.notes_folder);
-        c.kdbx = path(&self.kdbx_path);
-        c.kdbx_keyfile = path(&self.kdbx_keyfile);
-        c.dav = self.dav_enabled.then(|| DavConfig {
-            listen: ([127, 0, 0, 1], self.dav_port).into(),
-            username: "irohmerge".into(),
-            password_file: None,
-        });
-        Ok(c)
-    }
+/// Whether this platform's app is a front end for the daemon.
+/// (Tests run in-process everywhere.)
+pub const USES_DAEMON: bool = cfg!(all(target_os = "linux", not(test)));
+
+/// The daemon's control socket.
+pub fn daemon_socket() -> PathBuf {
+    std::env::var_os("IROHMERGE_SOCKET")
+        .map(PathBuf::from)
+        .unwrap_or_else(irohmerge_ipc::default_socket)
 }
 
-fn settings_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("settings.json")
-}
-
-pub fn load_settings(data_dir: &Path) -> Result<Option<Settings>> {
-    match std::fs::read(settings_path(data_dir)) {
-        Ok(b) => Ok(Some(serde_json::from_slice(&b).context("reading settings.json")?)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-
-pub fn save_settings(data_dir: &Path, s: &Settings) -> Result<()> {
-    std::fs::create_dir_all(data_dir)?;
-    irohmerge_core::node::write_private(&settings_path(data_dir), &serde_json::to_vec_pretty(s)?)
-}
-
-pub fn app() -> Result<Arc<App>> {
-    APP.lock()
-        .unwrap()
-        .clone()
-        .context("irohmerge is not running")
-}
-
-pub fn running() -> bool {
-    APP.lock().unwrap().is_some()
-}
-
-/// Start with the saved settings (or defaults). Does nothing if already running with the
-/// same configuration; restarts if the configuration changed.
+/// Start irohmerge in-process, or connect to the daemon. Starting again applies changed
+/// settings.
 pub async fn start(data_dir: PathBuf, default_name: &str) -> Result<()> {
-    let _guard = LIFECYCLE.lock().await;
-    let settings = match load_settings(&data_dir)? {
-        Some(s) => s,
-        None => {
-            let s = Settings { device_name: default_name.to_owned(), ..Default::default() };
-            save_settings(&data_dir, &s)?;
-            s
+    if USES_DAEMON {
+        let backend = Backend::Daemon(daemon_socket());
+        call_on(&backend, Request::Status).await?;
+        *BACKEND.lock().unwrap() = Some(backend);
+        return Ok(());
+    }
+    let current = BACKEND.lock().unwrap().clone();
+    let host = match current {
+        Some(Backend::Local(h, dir)) if dir == data_dir => h,
+        other => {
+            // A different data directory: stop the old device first.
+            if let Some(Backend::Local(old, _)) = other {
+                old.stop().await;
+            }
+            let h = Host::new(Box::new(JsonSettings { data_dir: data_dir.clone(), default_name: default_name.to_owned() }));
+            *BACKEND.lock().unwrap() = Some(Backend::Local(h.clone(), data_dir));
+            h
         }
     };
-    let config = settings.to_config(&data_dir)?;
-    let current = APP.lock().unwrap().clone();
-    let mut vault_key = None;
-    if let Some(app) = current {
-        if app.config == config {
-            return Ok(());
-        }
-        // Applying settings shouldn't lock the password vault.
-        vault_key = app.node.vault().export_key().ok();
-        app.shutdown().await;
-        *APP.lock().unwrap() = None;
-    }
-    let app = Arc::new(App::start(config).await?);
-    if let Some(key) = vault_key {
-        if let Err(e) = app.node.unlock_with_key(key) {
-            tracing::warn!("keeping the vault unlocked across the restart: {e:#}");
-        }
-    }
-    *APP.lock().unwrap() = Some(app);
-    let _ = EVENTS.send(Event::Started);
-    Ok(())
+    host.start().await
 }
 
 pub async fn stop() {
-    let _guard = LIFECYCLE.lock().await;
-    let app = APP.lock().unwrap().take();
-    if let Some(app) = app {
-        app.shutdown().await;
+    let b = BACKEND.lock().unwrap().clone();
+    if let Some(Backend::Local(h, _)) = b {
+        h.stop().await;
     }
 }
 
-/// Coarse change notifications for the UI and the Android sync adapters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Event {
-    Started,
-    /// A collection changed. `by` names the local component that made the change, or is
-    /// `None` for changes from other devices.
-    Changed { collection: Collection, by: Option<&'static str> },
+pub fn running() -> bool {
+    match &*BACKEND.lock().unwrap() {
+        Some(Backend::Local(h, _)) => h.is_running(),
+        Some(Backend::Daemon(_)) => true,
+        None => false,
+    }
 }
 
-pub static EVENTS: LazyLock<broadcast::Sender<Event>> = LazyLock::new(|| {
-    let (tx, _) = broadcast::channel(256);
-    // Forward store events of whichever app is running.
-    RT.spawn(async {
-        let mut started = EVENTS.subscribe();
-        loop {
-            // Only keep the subscription, not the app, so a restart can release it.
-            let Some(mut rx) = app().ok().map(|a| a.node.store().subscribe()) else {
-                if started.recv().await.is_err() {
-                    return;
-                }
-                continue;
-            };
-            loop {
-                tokio::select! {
-                    ev = rx.recv() => match ev {
-                        Ok(ev) => {
-                            let by = match ev.origin {
-                                irohmerge_core::store::Origin::Local(c) => Some(c),
-                                irohmerge_core::store::Origin::Remote(_) => None,
-                            };
-                            let _ = EVENTS.send(Event::Changed { collection: ev.collection, by });
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(_) => break,
-                    },
-                    s = started.recv() => match s {
-                        Ok(Event::Started) => break,
-                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(_) => return,
-                    },
-                }
-            }
-        }
-    });
-    tx
-});
+/// The in-process host (Android, Windows).
+pub fn host() -> Result<Arc<Host>> {
+    match backend()? {
+        Backend::Local(h, _) => Ok(h),
+        Backend::Daemon(_) => anyhow::bail!("not available when using the irohmerge daemon"),
+    }
+}
+
+/// The in-process app (Android, Windows).
+pub fn app() -> Result<Arc<App>> {
+    host()?.app()
+}
+
+async fn call_on(backend: &Backend, req: Request) -> Result<Reply> {
+    match backend {
+        Backend::Local(h, _) => irohmerge_ipc::handle(h, req).await,
+        #[cfg(unix)]
+        Backend::Daemon(socket) => irohmerge_ipc::call(socket, &req).await,
+        #[cfg(not(unix))]
+        Backend::Daemon(_) => anyhow::bail!("the daemon is only supported on Linux"),
+    }
+}
+
+/// Run a request on the irohmerge runtime.
+pub async fn call(req: Request) -> Result<Reply> {
+    let backend = backend()?;
+    RT.spawn(async move { call_on(&backend, req).await })
+        .await
+        .context("irohmerge task failed")?
+}
+
+/// Run a quick request, blocking the caller (for the UI's synchronous calls). Requests to
+/// the daemon time out instead of freezing the UI.
+pub fn call_blocking(req: Request) -> Result<Reply> {
+    let backend = backend()?;
+    RT.block_on(async move {
+        tokio::time::timeout(Duration::from_secs(10), call_on(&backend, req))
+            .await
+            .context("irohmerge didn't answer in time")?
+    })
+}
 
 pub fn init_logging() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -244,63 +153,6 @@ pub fn init_logging() {
     });
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn settings_roundtrip_and_validation() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(load_settings(dir.path()).unwrap().is_none());
-        let mut s = Settings { device_name: "phone".into(), ..Default::default() };
-        save_settings(dir.path(), &s).unwrap();
-        assert_eq!(load_settings(dir.path()).unwrap(), Some(s.clone()));
-        s.relay_mode = "custom".into();
-        assert!(s.to_config(dir.path()).is_err());
-        s.relay_urls = vec!["https://relay.example.org".into()];
-        let c = s.to_config(dir.path()).unwrap();
-        assert_eq!(c.relay, RelayConfig::Custom(vec!["https://relay.example.org".into()]));
-        s.notes = false;
-        s.notes_folder = Some("  ".into());
-        let c = s.to_config(dir.path()).unwrap();
-        assert!(!c.collections.contains(&Collection::Notes));
-        assert!(c.notes_folder.is_none());
-        // Unknown/missing fields fall back to defaults.
-        let s: Settings = serde_json::from_str(r#"{"device_name":"x"}"#).unwrap();
-        assert!(s.calendars && s.dav_enabled);
-    }
-}
-
 /// Tests using the process-wide runtime must not run concurrently.
 #[cfg(test)]
 pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(test)]
-mod restart_tests {
-    use super::*;
-
-    /// Applying new settings restarts the node in place (the database must be released
-    /// by the old node before the new one opens it).
-    #[test]
-    fn restart_with_new_settings() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        let mut s = Settings { device_name: "a".into(), mdns: false, relay_mode: "disabled".into(), dav_enabled: false, ..Default::default() };
-        save_settings(dir.path(), &s).unwrap();
-        RT.block_on(start(dir.path().to_owned(), "x")).unwrap();
-        // Something watching for changes, like the UI.
-        let _rx = EVENTS.subscribe();
-        app().unwrap().node.vault().init(b"passphrase").unwrap();
-        s.notes_folder = Some(dir.path().join("Notes").to_string_lossy().into_owned());
-        save_settings(dir.path(), &s).unwrap();
-        let r = RT.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(20), start(dir.path().to_owned(), "x")).await
-        });
-        assert!(r.is_ok(), "restart hung");
-        r.unwrap().unwrap();
-        // The vault stays unlocked across a restart.
-        assert!(app().unwrap().node.vault().is_unlocked());
-        assert!(dir.path().join("Notes").is_dir());
-        RT.block_on(stop());
-    }
-}

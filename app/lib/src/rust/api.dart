@@ -7,12 +7,10 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-import 'runtime.dart';
+// These functions are ignored because they are not marked as `pub`: `ok`, `unexpected`
 
-// These functions are ignored because they are not marked as `pub`: `on_rt`
-
-/// Start irohmerge (or restart it if the settings changed). `default_name` is used as
-/// the device name on first start.
+/// Start irohmerge (or apply changed settings), or connect to the daemon on Linux.
+/// `default_name` is used as the device name on first start.
 Future<void> start({required String dataDir, required String defaultName}) =>
     RustLib.instance.api.crateApiStart(
       dataDir: dataDir,
@@ -23,22 +21,22 @@ Future<void> stop() => RustLib.instance.api.crateApiStop();
 
 bool isRunning() => RustLib.instance.api.crateApiIsRunning();
 
-Settings loadSettings({required String dataDir}) =>
-    RustLib.instance.api.crateApiLoadSettings(dataDir: dataDir);
+/// Whether this app is a front end for the irohmerge daemon (Linux).
+bool usesDaemon() => RustLib.instance.api.crateApiUsesDaemon();
 
-/// Save settings and restart with them.
-Future<void> applySettings({
-  required String dataDir,
-  required Settings settings,
-}) => RustLib.instance.api.crateApiApplySettings(
-  dataDir: dataDir,
-  settings: settings,
-);
+/// The daemon's control socket (shown when it can't be reached).
+String daemonSocket() => RustLib.instance.api.crateApiDaemonSocket();
+
+SettingsPage loadSettings() => RustLib.instance.api.crateApiLoadSettings();
+
+/// Save settings and apply them.
+Future<void> applySettings({required Settings settings}) =>
+    RustLib.instance.api.crateApiApplySettings(settings: settings);
 
 StatusView status() => RustLib.instance.api.crateApiStatus();
 
-/// Waits until something changes (data, connections are polled by the UI), or the timeout
-/// passes. Returns true if something changed.
+/// Waits until something changes (data, a transfer starting or ending), or the timeout
+/// passes. Returns true if something changed. Connections and progress are polled.
 Future<bool> waitForChange({required int timeoutMs}) =>
     RustLib.instance.api.crateApiWaitForChange(timeoutMs: timeoutMs);
 
@@ -60,9 +58,37 @@ void syncNow() => RustLib.instance.api.crateApiSyncNow();
 String normalizeDeviceId({required String id}) =>
     RustLib.instance.api.crateApiNormalizeDeviceId(id: id);
 
+/// Queue files or folders to send to a device. Returns how many files were queued.
+/// `delete_after`: the paths are temporary copies to delete once sent.
+Future<int> sendFiles({
+  required String deviceId,
+  required List<String> paths,
+  required bool deleteAfter,
+}) => RustLib.instance.api.crateApiSendFiles(
+  deviceId: deviceId,
+  paths: paths,
+  deleteAfter: deleteAfter,
+);
+
+void cancelTransfer({required String id}) =>
+    RustLib.instance.api.crateApiCancelTransfer(id: id);
+
+void clearTransfers() => RustLib.instance.api.crateApiClearTransfers();
+
+/// The services a device exposes (it must be reachable).
+Future<List<String>> remoteServices({required String deviceId}) =>
+    RustLib.instance.api.crateApiRemoteServices(deviceId: deviceId);
+
+/// Stop a forward added from the command line (forwards from the settings are removed by
+/// editing the settings).
+void removeForward({required BigInt id}) =>
+    RustLib.instance.api.crateApiRemoveForward(id: id);
+
 Future<void> vaultSetup({required String passphrase}) =>
     RustLib.instance.api.crateApiVaultSetup(passphrase: passphrase);
 
+/// `remember` keeps the key in the data directory (used with the daemon; the apps keep
+/// it in the platform keystore instead, see [`vault_export_key`]).
 Future<void> vaultUnlock({
   required String passphrase,
   required bool remember,
@@ -73,9 +99,11 @@ Future<void> vaultUnlock({
 
 void vaultLock() => RustLib.instance.api.crateApiVaultLock();
 
+/// Delete a key remembered in the data directory.
 void vaultForget() => RustLib.instance.api.crateApiVaultForget();
 
 /// The raw vault key, to keep in the platform keystore. Requires the vault unlocked.
+/// Only for in-process use: the key never leaves the daemon.
 Uint8List vaultExportKey() => RustLib.instance.api.crateApiVaultExportKey();
 
 void vaultUnlockWithKey({required List<int> key}) =>
@@ -102,6 +130,24 @@ List<HistoryView> history({required String entryId, required bool reveal}) =>
 int deleteHistory({required String entryId, required List<String> ids}) =>
     RustLib.instance.api.crateApiDeleteHistory(entryId: entryId, ids: ids);
 
+class ExposedService {
+  final String name;
+  final String target;
+
+  const ExposedService({required this.name, required this.target});
+
+  @override
+  int get hashCode => name.hashCode ^ target.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ExposedService &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          target == other.target;
+}
+
 class FieldView {
   final String name;
   final String value;
@@ -118,6 +164,83 @@ class FieldView {
           runtimeType == other.runtimeType &&
           name == other.name &&
           value == other.value;
+}
+
+class ForwardConfig {
+  final String device;
+  final String service;
+  final String listen;
+
+  const ForwardConfig({
+    required this.device,
+    required this.service,
+    required this.listen,
+  });
+
+  @override
+  int get hashCode => device.hashCode ^ service.hashCode ^ listen.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ForwardConfig &&
+          runtimeType == other.runtimeType &&
+          device == other.device &&
+          service == other.service &&
+          listen == other.listen;
+}
+
+class ForwardView {
+  final BigInt id;
+  final String deviceId;
+  final String deviceName;
+  final String service;
+  final String listen;
+
+  /// From the settings (else added with the command line until the daemon stops).
+  final bool persistent;
+  final int connections;
+  final BigInt total;
+  final String? error;
+
+  const ForwardView({
+    required this.id,
+    required this.deviceId,
+    required this.deviceName,
+    required this.service,
+    required this.listen,
+    required this.persistent,
+    required this.connections,
+    required this.total,
+    this.error,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      deviceId.hashCode ^
+      deviceName.hashCode ^
+      service.hashCode ^
+      listen.hashCode ^
+      persistent.hashCode ^
+      connections.hashCode ^
+      total.hashCode ^
+      error.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ForwardView &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          deviceId == other.deviceId &&
+          deviceName == other.deviceName &&
+          service == other.service &&
+          listen == other.listen &&
+          persistent == other.persistent &&
+          connections == other.connections &&
+          total == other.total &&
+          error == other.error;
 }
 
 class HistoryView {
@@ -220,16 +343,61 @@ class PeerView {
   final bool connected;
   final List<String> collections;
 
+  /// "direct" or "relay" while connected, else empty.
+  final String path;
+
+  /// The peer's address on the current path (IP:port or relay URL).
+  final String remote;
+  final int rttMs;
+  final List<String> otherPaths;
+  final BigInt sentBytes;
+  final BigInt receivedBytes;
+  final PlatformInt64? connectedSinceMs;
+
+  /// Whether everything is in sync (while connected).
+  final bool? inSync;
+  final int pendingDocs;
+  final PlatformInt64? lastChangeMs;
+  final PlatformInt64? lastSeenMs;
+  final PlatformInt64? lastSyncedMs;
+
   const PeerView({
     required this.id,
     required this.name,
     required this.connected,
     required this.collections,
+    required this.path,
+    required this.remote,
+    required this.rttMs,
+    required this.otherPaths,
+    required this.sentBytes,
+    required this.receivedBytes,
+    this.connectedSinceMs,
+    this.inSync,
+    required this.pendingDocs,
+    this.lastChangeMs,
+    this.lastSeenMs,
+    this.lastSyncedMs,
   });
 
   @override
   int get hashCode =>
-      id.hashCode ^ name.hashCode ^ connected.hashCode ^ collections.hashCode;
+      id.hashCode ^
+      name.hashCode ^
+      connected.hashCode ^
+      collections.hashCode ^
+      path.hashCode ^
+      remote.hashCode ^
+      rttMs.hashCode ^
+      otherPaths.hashCode ^
+      sentBytes.hashCode ^
+      receivedBytes.hashCode ^
+      connectedSinceMs.hashCode ^
+      inSync.hashCode ^
+      pendingDocs.hashCode ^
+      lastChangeMs.hashCode ^
+      lastSeenMs.hashCode ^
+      lastSyncedMs.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -239,7 +407,134 @@ class PeerView {
           id == other.id &&
           name == other.name &&
           connected == other.connected &&
-          collections == other.collections;
+          collections == other.collections &&
+          path == other.path &&
+          remote == other.remote &&
+          rttMs == other.rttMs &&
+          otherPaths == other.otherPaths &&
+          sentBytes == other.sentBytes &&
+          receivedBytes == other.receivedBytes &&
+          connectedSinceMs == other.connectedSinceMs &&
+          inSync == other.inSync &&
+          pendingDocs == other.pendingDocs &&
+          lastChangeMs == other.lastChangeMs &&
+          lastSeenMs == other.lastSeenMs &&
+          lastSyncedMs == other.lastSyncedMs;
+}
+
+class Settings {
+  final String deviceName;
+  final String relayMode;
+  final List<String> relayUrls;
+  final bool mdns;
+  final int port;
+  final bool passwords;
+  final bool notes;
+  final bool contacts;
+  final bool calendars;
+  final String? notesFolder;
+  final String? kdbxPath;
+  final String? kdbxKeyfile;
+  final bool davEnabled;
+  final int davPort;
+  final bool receiveFiles;
+  final String? filesFolder;
+  final List<ExposedService> exposed;
+  final List<ForwardConfig> forwards;
+
+  const Settings({
+    required this.deviceName,
+    required this.relayMode,
+    required this.relayUrls,
+    required this.mdns,
+    required this.port,
+    required this.passwords,
+    required this.notes,
+    required this.contacts,
+    required this.calendars,
+    this.notesFolder,
+    this.kdbxPath,
+    this.kdbxKeyfile,
+    required this.davEnabled,
+    required this.davPort,
+    required this.receiveFiles,
+    this.filesFolder,
+    required this.exposed,
+    required this.forwards,
+  });
+
+  @override
+  int get hashCode =>
+      deviceName.hashCode ^
+      relayMode.hashCode ^
+      relayUrls.hashCode ^
+      mdns.hashCode ^
+      port.hashCode ^
+      passwords.hashCode ^
+      notes.hashCode ^
+      contacts.hashCode ^
+      calendars.hashCode ^
+      notesFolder.hashCode ^
+      kdbxPath.hashCode ^
+      kdbxKeyfile.hashCode ^
+      davEnabled.hashCode ^
+      davPort.hashCode ^
+      receiveFiles.hashCode ^
+      filesFolder.hashCode ^
+      exposed.hashCode ^
+      forwards.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is Settings &&
+          runtimeType == other.runtimeType &&
+          deviceName == other.deviceName &&
+          relayMode == other.relayMode &&
+          relayUrls == other.relayUrls &&
+          mdns == other.mdns &&
+          port == other.port &&
+          passwords == other.passwords &&
+          notes == other.notes &&
+          contacts == other.contacts &&
+          calendars == other.calendars &&
+          notesFolder == other.notesFolder &&
+          kdbxPath == other.kdbxPath &&
+          kdbxKeyfile == other.kdbxKeyfile &&
+          davEnabled == other.davEnabled &&
+          davPort == other.davPort &&
+          receiveFiles == other.receiveFiles &&
+          filesFolder == other.filesFolder &&
+          exposed == other.exposed &&
+          forwards == other.forwards;
+}
+
+class SettingsPage {
+  final Settings settings;
+
+  /// False if the settings are managed elsewhere (e.g. by NixOS).
+  final bool editable;
+
+  /// Where they are kept.
+  final String location;
+
+  const SettingsPage({
+    required this.settings,
+    required this.editable,
+    required this.location,
+  });
+
+  @override
+  int get hashCode => settings.hashCode ^ editable.hashCode ^ location.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SettingsPage &&
+          runtimeType == other.runtimeType &&
+          settings == other.settings &&
+          editable == other.editable &&
+          location == other.location;
 }
 
 class StatusView {
@@ -258,8 +553,14 @@ class StatusView {
   final int contacts;
   final int calendarItems;
 
-  /// Problems with the notes folder, KeePass file or CalDAV server.
+  /// Problems with the notes folder, KeePass file, CalDAV server or port forwards.
   final List<String> warnings;
+
+  /// Where received files go (`None`: receiving is off).
+  final String? filesDir;
+  final List<TransferView> transfers;
+  final List<ForwardView> forwards;
+  final List<ExposedService> exposed;
 
   const StatusView({
     required this.deviceId,
@@ -277,6 +578,10 @@ class StatusView {
     required this.contacts,
     required this.calendarItems,
     required this.warnings,
+    this.filesDir,
+    required this.transfers,
+    required this.forwards,
+    required this.exposed,
   });
 
   @override
@@ -295,7 +600,11 @@ class StatusView {
       notes.hashCode ^
       contacts.hashCode ^
       calendarItems.hashCode ^
-      warnings.hashCode;
+      warnings.hashCode ^
+      filesDir.hashCode ^
+      transfers.hashCode ^
+      forwards.hashCode ^
+      exposed.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -316,7 +625,74 @@ class StatusView {
           notes == other.notes &&
           contacts == other.contacts &&
           calendarItems == other.calendarItems &&
-          warnings == other.warnings;
+          warnings == other.warnings &&
+          filesDir == other.filesDir &&
+          transfers == other.transfers &&
+          forwards == other.forwards &&
+          exposed == other.exposed;
+}
+
+class TransferView {
+  final String id;
+  final String deviceId;
+  final String deviceName;
+  final bool sending;
+  final String name;
+  final BigInt size;
+  final BigInt transferred;
+
+  /// "queued", "active", "done", "failed" or "cancelled".
+  final String state;
+  final String? error;
+
+  /// The source file, or where a received file was saved.
+  final String? path;
+  final PlatformInt64 updatedMs;
+
+  const TransferView({
+    required this.id,
+    required this.deviceId,
+    required this.deviceName,
+    required this.sending,
+    required this.name,
+    required this.size,
+    required this.transferred,
+    required this.state,
+    this.error,
+    this.path,
+    required this.updatedMs,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      deviceId.hashCode ^
+      deviceName.hashCode ^
+      sending.hashCode ^
+      name.hashCode ^
+      size.hashCode ^
+      transferred.hashCode ^
+      state.hashCode ^
+      error.hashCode ^
+      path.hashCode ^
+      updatedMs.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TransferView &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          deviceId == other.deviceId &&
+          deviceName == other.deviceName &&
+          sending == other.sending &&
+          name == other.name &&
+          size == other.size &&
+          transferred == other.transferred &&
+          state == other.state &&
+          error == other.error &&
+          path == other.path &&
+          updatedMs == other.updatedMs;
 }
 
 enum VaultState { notSetUp, locked, unlocked }

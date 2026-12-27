@@ -13,8 +13,6 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated_io.dart';
 
-import 'runtime.dart';
-
 abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   RustLibApiImplPlatform({
     required super.handler,
@@ -33,10 +31,25 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool dco_decode_bool(dynamic raw);
 
   @protected
+  bool dco_decode_box_autoadd_bool(dynamic raw);
+
+  @protected
+  PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw);
+
+  @protected
   Settings dco_decode_box_autoadd_settings(dynamic raw);
 
   @protected
+  ExposedService dco_decode_exposed_service(dynamic raw);
+
+  @protected
   FieldView dco_decode_field_view(dynamic raw);
+
+  @protected
+  ForwardConfig dco_decode_forward_config(dynamic raw);
+
+  @protected
+  ForwardView dco_decode_forward_view(dynamic raw);
 
   @protected
   HistoryView dco_decode_history_view(dynamic raw);
@@ -54,7 +67,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<String> dco_decode_list_String(dynamic raw);
 
   @protected
+  List<ExposedService> dco_decode_list_exposed_service(dynamic raw);
+
+  @protected
   List<FieldView> dco_decode_list_field_view(dynamic raw);
+
+  @protected
+  List<ForwardConfig> dco_decode_list_forward_config(dynamic raw);
+
+  @protected
+  List<ForwardView> dco_decode_list_forward_view(dynamic raw);
 
   @protected
   List<HistoryView> dco_decode_list_history_view(dynamic raw);
@@ -72,7 +94,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
 
   @protected
+  List<TransferView> dco_decode_list_transfer_view(dynamic raw);
+
+  @protected
   String? dco_decode_opt_String(dynamic raw);
+
+  @protected
+  bool? dco_decode_opt_box_autoadd_bool(dynamic raw);
+
+  @protected
+  PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw);
 
   @protected
   PasswordView dco_decode_password_view(dynamic raw);
@@ -84,7 +115,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Settings dco_decode_settings(dynamic raw);
 
   @protected
+  SettingsPage dco_decode_settings_page(dynamic raw);
+
+  @protected
   StatusView dco_decode_status_view(dynamic raw);
+
+  @protected
+  TransferView dco_decode_transfer_view(dynamic raw);
 
   @protected
   int dco_decode_u_16(dynamic raw);
@@ -114,10 +151,25 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool sse_decode_bool(SseDeserializer deserializer);
 
   @protected
+  bool sse_decode_box_autoadd_bool(SseDeserializer deserializer);
+
+  @protected
+  PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer);
+
+  @protected
   Settings sse_decode_box_autoadd_settings(SseDeserializer deserializer);
 
   @protected
+  ExposedService sse_decode_exposed_service(SseDeserializer deserializer);
+
+  @protected
   FieldView sse_decode_field_view(SseDeserializer deserializer);
+
+  @protected
+  ForwardConfig sse_decode_forward_config(SseDeserializer deserializer);
+
+  @protected
+  ForwardView sse_decode_forward_view(SseDeserializer deserializer);
 
   @protected
   HistoryView sse_decode_history_view(SseDeserializer deserializer);
@@ -135,7 +187,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<String> sse_decode_list_String(SseDeserializer deserializer);
 
   @protected
+  List<ExposedService> sse_decode_list_exposed_service(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<FieldView> sse_decode_list_field_view(SseDeserializer deserializer);
+
+  @protected
+  List<ForwardConfig> sse_decode_list_forward_config(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<ForwardView> sse_decode_list_forward_view(SseDeserializer deserializer);
 
   @protected
   List<HistoryView> sse_decode_list_history_view(SseDeserializer deserializer);
@@ -155,7 +220,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
 
   @protected
+  List<TransferView> sse_decode_list_transfer_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   String? sse_decode_opt_String(SseDeserializer deserializer);
+
+  @protected
+  bool? sse_decode_opt_box_autoadd_bool(SseDeserializer deserializer);
+
+  @protected
+  PlatformInt64? sse_decode_opt_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
   PasswordView sse_decode_password_view(SseDeserializer deserializer);
@@ -167,7 +243,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Settings sse_decode_settings(SseDeserializer deserializer);
 
   @protected
+  SettingsPage sse_decode_settings_page(SseDeserializer deserializer);
+
+  @protected
   StatusView sse_decode_status_view(SseDeserializer deserializer);
+
+  @protected
+  TransferView sse_decode_transfer_view(SseDeserializer deserializer);
 
   @protected
   int sse_decode_u_16(SseDeserializer deserializer);
@@ -200,10 +282,31 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_bool(bool self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_bool(bool self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_i_64(
+    PlatformInt64 self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_settings(Settings self, SseSerializer serializer);
 
   @protected
+  void sse_encode_exposed_service(
+    ExposedService self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_field_view(FieldView self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_forward_config(ForwardConfig self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_forward_view(ForwardView self, SseSerializer serializer);
 
   @protected
   void sse_encode_history_view(HistoryView self, SseSerializer serializer);
@@ -221,8 +324,26 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
 
   @protected
+  void sse_encode_list_exposed_service(
+    List<ExposedService> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_field_view(
     List<FieldView> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_forward_config(
+    List<ForwardConfig> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_forward_view(
+    List<ForwardView> self,
     SseSerializer serializer,
   );
 
@@ -251,7 +372,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_transfer_view(
+    List<TransferView> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_String(String? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_bool(bool? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_i_64(
+    PlatformInt64? self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_password_view(PasswordView self, SseSerializer serializer);
@@ -263,7 +399,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_settings(Settings self, SseSerializer serializer);
 
   @protected
+  void sse_encode_settings_page(SettingsPage self, SseSerializer serializer);
+
+  @protected
   void sse_encode_status_view(StatusView self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_transfer_view(TransferView self, SseSerializer serializer);
 
   @protected
   void sse_encode_u_16(int self, SseSerializer serializer);

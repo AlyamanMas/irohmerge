@@ -12,6 +12,7 @@ crate-type = ["cdylib", "staticlib", "lib"]
 [dependencies]
 irohmerge-app = { path = "../app" }
 irohmerge-core = { path = "../core" }
+irohmerge-ipc = { path = "../ipc" }
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

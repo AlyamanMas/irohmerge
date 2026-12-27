@@ -12,7 +12,10 @@ use irohmerge_core::model::dav::{DavError, DavKind};
 use irohmerge_core::store::Origin;
 use serde_json::{Value, json};
 
-use crate::runtime::{self, Event, RT};
+use irohmerge_app::host::HostEvent;
+use irohmerge_core::net::files::{Direction, TransferState};
+
+use crate::runtime::{self, RT};
 
 /// Changes made by the sync adapters are tagged with this, so they don't trigger another
 /// sync of the same data.
@@ -117,7 +120,7 @@ pub fn dispatch(method: &str, args: Value) -> Result<Value> {
             // Blocks the calling (background) thread until contacts or calendars changed on
             // another device, or the timeout passes. Returns the changed collections.
             let timeout = Duration::from_millis(args["timeoutMs"].as_u64().unwrap_or(60_000));
-            let mut rx = runtime::EVENTS.subscribe();
+            let mut rx = runtime::host()?.subscribe();
             let changed = RT.block_on(async move {
                 let mut changed = std::collections::BTreeSet::new();
                 let deadline = tokio::time::Instant::now() + timeout;
@@ -129,13 +132,13 @@ pub fn dispatch(method: &str, args: Value) -> Result<Value> {
                         Duration::from_millis(500)
                     };
                     match tokio::time::timeout(wait, rx.recv()).await {
-                        Ok(Ok(Event::Changed { collection, by }))
+                        Ok(Ok(HostEvent::Changed { collection, by }))
                             if by != Some("android")
                                 && matches!(collection, Collection::Contacts | Collection::Calendars) =>
                         {
                             changed.insert(collection.to_string());
                         }
-                        Ok(Ok(Event::Started)) => {
+                        Ok(Ok(HostEvent::Started)) => {
                             changed.insert("contacts".into());
                             changed.insert("calendars".into());
                         }
@@ -146,6 +149,43 @@ pub fn dispatch(method: &str, args: Value) -> Result<Value> {
             });
             json!(changed.into_iter().collect::<Vec<_>>())
         }
+        "waitForReceived" => {
+            // Blocks until files were received from another device (for notifications),
+            // or the timeout passes. Returns the received files.
+            let timeout = Duration::from_millis(args["timeoutMs"].as_u64().unwrap_or(60_000));
+            let mut rx = runtime::host()?.subscribe();
+            let received = RT.block_on(async move {
+                let mut got = Vec::new();
+                let deadline = tokio::time::Instant::now() + timeout;
+                loop {
+                    let wait = if got.is_empty() {
+                        deadline.saturating_duration_since(tokio::time::Instant::now())
+                    } else {
+                        Duration::from_millis(1000)
+                    };
+                    match tokio::time::timeout(wait, rx.recv()).await {
+                        Ok(Ok(HostEvent::Transfer(t)))
+                            if t.direction == Direction::Receive && t.state == TransferState::Done =>
+                        {
+                            got.push(t);
+                        }
+                        Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                        Ok(Err(_)) | Err(_) => return got,
+                    }
+                }
+            });
+            let app = runtime::app()?;
+            let names: std::collections::HashMap<_, _> =
+                app.node.status()?.peers.into_iter().map(|p| (p.id, p.name)).collect();
+            json!(received
+                .iter()
+                .map(|t| json!({
+                    "name": t.name,
+                    "path": t.path,
+                    "from": names.get(&t.device).cloned().unwrap_or_default(),
+                }))
+                .collect::<Vec<_>>())
+        }
         other => bail!("unknown method {other}"),
     })
 }
@@ -153,6 +193,7 @@ pub fn dispatch(method: &str, args: Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use irohmerge_app::settings::{JsonSettings, Settings, SettingsStore};
 
     fn call(method: &str, args: Value) -> Value {
         dispatch(method, args).unwrap()
@@ -163,9 +204,9 @@ mod tests {
         let _guard = runtime::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         // Keep the test away from the network and fixed ports.
-        let mut s = runtime::Settings { device_name: "phone".into(), mdns: false, relay_mode: "disabled".into(), ..Default::default() };
+        let mut s = Settings { device_name: "phone".into(), mdns: false, relay_mode: "disabled".into(), ..Default::default() };
         s.dav_enabled = false;
-        runtime::save_settings(dir.path(), &s).unwrap();
+        JsonSettings { data_dir: dir.path().to_owned(), default_name: "x".into() }.save(&s).unwrap();
         call("start", json!({"dataDir": dir.path().to_str().unwrap(), "defaultName": "x"}));
         assert_eq!(call("running", json!({})), json!(true));
         assert_eq!(call("status", json!({}))["deviceName"], "phone");
@@ -189,6 +230,7 @@ mod tests {
 
         // Changes made through this API don't wake the waiter (they came from Android).
         assert_eq!(call("waitForChange", json!({"timeoutMs": 200})), json!([]));
+        assert_eq!(call("waitForReceived", json!({"timeoutMs": 100})), json!([]));
         assert!(dispatch("nope", json!({})).is_err());
         assert!(dispatch("davBooks", json!({"kind": "bogus"})).is_err());
         call("stop", json!({}));
