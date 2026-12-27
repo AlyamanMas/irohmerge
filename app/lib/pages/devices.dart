@@ -422,6 +422,8 @@ class _ScanCode extends StatefulWidget {
 
 class _ScanCodeState extends State<_ScanCode> {
   bool _handled = false;
+  // The camera keeps seeing the code: a code that failed isn't tried again by itself.
+  String? _tried;
 
   @override
   Widget build(BuildContext context) {
@@ -431,8 +433,9 @@ class _ScanCodeState extends State<_ScanCode> {
         template: const ScannerTemplate.minimal(),
         onDetect: (capture) {
           final value = capture.barcode.text;
-          if (_handled || !value.startsWith('irohmerge:pair')) return;
+          if (_handled || value == _tried || !value.startsWith('irohmerge:pair')) return;
           _handled = true;
+          _tried = value;
           _join(context, value).whenComplete(() => _handled = false);
         },
       ),

@@ -21,6 +21,7 @@ class SettingsPage extends StatefulWidget {
 
 class _SettingsPageState extends State<SettingsPage> {
   rust.Settings? _saved;
+  String? _loadError;
   late _Draft _d;
   bool _editable = true;
   String _location = '';
@@ -49,8 +50,11 @@ class _SettingsPageState extends State<SettingsPage> {
       _saved = page.settings;
       _editable = page.editable;
       _location = page.location;
+      _loadError = null;
     } catch (e) {
-      _saved ??= state.settingsPage.settings;
+      // Keep showing what was loaded before, if anything; otherwise the error.
+      _loadError = errorText(e);
+      if (_saved == null) return;
     }
     _version = state.settingsVersion;
     _d = _Draft.of(_saved!);
@@ -113,6 +117,23 @@ class _SettingsPageState extends State<SettingsPage> {
   Widget build(BuildContext context) {
     final status = AppScope.of(context).status;
     final theme = Theme.of(context);
+    if (_saved == null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Text("Can't load the settings", style: theme.textTheme.titleMedium),
+            const SizedBox(height: 8),
+            Text(_loadError ?? '', textAlign: TextAlign.center),
+            const SizedBox(height: 16),
+            FilledButton(
+              onPressed: () => setState(() => _load(AppScope.of(context))),
+              child: const Text('Try again'),
+            ),
+          ]),
+        ),
+      );
+    }
     Widget header(String text) => Padding(
           padding: const EdgeInsets.fromLTRB(16, 24, 16, 8),
           child: Text(text, style: theme.textTheme.titleSmall?.copyWith(color: theme.colorScheme.primary)),
