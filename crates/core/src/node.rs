@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use iroh::endpoint::{Connection, presets};
@@ -28,6 +28,18 @@ const NODE_TABLE: &str = "node";
 const GROUP_SECRET: &str = "group-secret";
 const ORIGIN: Origin = Origin::Local("node");
 const ADDRS_TABLE: &str = "peer-addrs";
+/// When each peer was last connected / last fully in sync (Unix ms, big endian), keyed
+/// like [`ADDRS_TABLE`].
+const SEEN_TABLE: &str = "peer-seen";
+const SYNCED_TABLE: &str = "peer-synced";
+
+fn unix_ms(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn peer_key(id: &DeviceId) -> String {
+    data_encoding::HEXLOWER.encode(id.as_bytes())
+}
 
 /// A device id in the hex form used as key of [`ADDRS_TABLE`].
 struct DocIdHex(DeviceId);
@@ -113,8 +125,48 @@ pub struct PeerStatus {
     pub removed: bool,
     /// Collections the peer carries (known while connected).
     pub collections: Option<BTreeSet<Collection>>,
-    /// Whether the connection is direct (true) or through a relay (false), if connected.
-    pub direct: Option<bool>,
+    /// The current connection, if connected.
+    pub connection: Option<ConnectionInfo>,
+    /// Sync progress, if connected.
+    pub sync: Option<SyncProgress>,
+    /// When the device was last connected (Unix ms; now if connected).
+    pub last_seen: Option<u64>,
+    /// When the two devices were last known to be fully in sync (Unix ms).
+    pub last_synced: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PathKind {
+    /// Directly over UDP (LAN, or through the NAT after hole punching).
+    Direct,
+    /// Through a relay server, because no direct path works (yet).
+    Relay,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionInfo {
+    /// The path currently used.
+    pub kind: PathKind,
+    /// The peer's address on that path (IP:port, or the relay's URL).
+    pub remote: String,
+    pub rtt_ms: u32,
+    /// Other open paths, e.g. a relay path kept as fallback for a direct one.
+    pub other_paths: Vec<String>,
+    pub sent_bytes: u64,
+    pub received_bytes: u64,
+    /// When this connection was established (Unix ms).
+    pub since: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncProgress {
+    /// All shared documents are the same on both devices.
+    pub in_sync: bool,
+    /// Documents currently being reconciled.
+    pub pending_docs: usize,
+    /// When a change was last exchanged in this connection (Unix ms).
+    pub last_change: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +193,7 @@ struct SessionEntry {
     /// devices dial each other at once, that connection wins.
     preferred: bool,
     info: watch::Receiver<Option<PeerInfo>>,
+    since: SystemTime,
 }
 
 struct Inner {
@@ -473,13 +526,31 @@ impl Node {
             }
             let session = sessions.get(&m.id).filter(|s| s.conn.close_reason().is_none());
             let info = session.and_then(|s| s.info.borrow().clone());
+            let connected = info.is_some();
+            let stored = |table| {
+                self.inner
+                    .store
+                    .kv_get(table, &peer_key(&m.id))
+                    .ok()
+                    .flatten()
+                    .and_then(|b| Some(u64::from_be_bytes(b.try_into().ok()?)))
+            };
             peers.push(PeerStatus {
                 id: format_device_id(&m.id),
                 name: info.as_ref().map(|i| i.name.clone()).unwrap_or(m.name),
-                direct: session
-                    .filter(|_| info.is_some())
-                    .and_then(|s| s.conn.paths().iter().find(|p| p.is_selected()).map(|p| p.is_ip())),
-                connected: info.is_some(),
+                connection: session.filter(|_| connected).and_then(connection_info),
+                sync: info.as_ref().map(|i| SyncProgress {
+                    in_sync: i.in_sync(),
+                    pending_docs: i.pending_docs,
+                    last_change: i.last_change.map(unix_ms),
+                }),
+                last_seen: if connected { Some(unix_ms(SystemTime::now())) } else { stored(SEEN_TABLE) },
+                last_synced: if info.as_ref().is_some_and(|i| i.in_sync()) {
+                    Some(unix_ms(SystemTime::now()))
+                } else {
+                    stored(SYNCED_TABLE)
+                },
+                connected,
                 removed: m.removed,
                 collections: info.map(|i| i.collections),
             });
@@ -501,6 +572,26 @@ impl Node {
             warn!("router shutdown: {e}");
         }
     }
+}
+
+fn connection_info(s: &SessionEntry) -> Option<ConnectionInfo> {
+    let paths = s.conn.paths();
+    let selected = paths.iter().find(|p| p.is_selected())?;
+    let describe = |a: &iroh::TransportAddr| match a {
+        iroh::TransportAddr::Ip(ip) => ip.to_string(),
+        iroh::TransportAddr::Relay(r) => r.to_string(),
+        other => format!("{other:?}"),
+    };
+    let stats = s.conn.stats();
+    Some(ConnectionInfo {
+        kind: if selected.is_ip() { PathKind::Direct } else { PathKind::Relay },
+        remote: describe(selected.remote_addr()),
+        rtt_ms: selected.rtt().as_millis().min(u32::MAX as u128) as u32,
+        other_paths: paths.iter().filter(|p| !p.is_selected()).map(|p| describe(p.remote_addr())).collect(),
+        sent_bytes: stats.udp_tx.bytes,
+        received_bytes: stats.udp_rx.bytes,
+        since: unix_ms(s.since),
+    })
 }
 
 async fn build_endpoint(cfg: &NodeConfig, secret_key: iroh::SecretKey, book: &iroh::address_lookup::MemoryLookup) -> Result<Endpoint> {
@@ -594,7 +685,7 @@ impl Inner {
         }
         let id = self.next_session.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = watch::channel(None);
-        sessions.insert(peer, SessionEntry { id, conn: conn.clone(), preferred, info: rx });
+        sessions.insert(peer, SessionEntry { id, conn: conn.clone(), preferred, info: rx, since: SystemTime::now() });
         Some((id, tx))
     }
 
@@ -618,7 +709,14 @@ impl Inner {
         strings.truncate(16);
         self.book.add_endpoint_info(addr_from_strings(peer, &strings));
         if let Ok(bytes) = postcard::to_stdvec(&strings) {
-            let _ = self.store.kv_put(ADDRS_TABLE, &data_encoding::HEXLOWER.encode(peer.as_bytes()), &bytes);
+            let _ = self.store.kv_put(ADDRS_TABLE, &peer_key(&peer), &bytes);
+        }
+    }
+
+    fn record_time(&self, table: &str, peer: &DeviceId) {
+        let now = unix_ms(SystemTime::now());
+        if let Err(e) = self.store.kv_put(table, &peer_key(peer), &now.to_be_bytes()) {
+            debug!("recording {table}: {e:#}");
         }
     }
 
@@ -637,7 +735,36 @@ impl Inner {
             return Ok(());
         };
         self.remember_addrs(&conn);
+        self.record_time(SEEN_TABLE, &peer);
+        // Record progress as it happens, so it survives crashes and restarts.
+        let mut watch = info.subscribe();
+        let recorder = {
+            let inner = self.clone();
+            tokio::spawn(async move {
+                let mut last_seen = Instant::now();
+                let mut synced_written: Option<Instant> = None;
+                loop {
+                    let in_sync = watch.borrow_and_update().as_ref().is_some_and(|i| i.in_sync());
+                    if !in_sync {
+                        synced_written = None;
+                    } else if synced_written.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
+                        inner.record_time(SYNCED_TABLE, &peer);
+                        synced_written = Some(Instant::now());
+                    }
+                    if last_seen.elapsed() > Duration::from_secs(60) {
+                        inner.record_time(SEEN_TABLE, &peer);
+                        last_seen = Instant::now();
+                    }
+                    tokio::select! {
+                        r = watch.changed() => if r.is_err() { return },
+                        _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    }
+                }
+            })
+        };
         let r = sync::run(self.sync_context(), conn.clone(), dialer, info).await;
+        recorder.abort();
+        self.record_time(SEEN_TABLE, &peer);
         self.unregister(&peer, id);
         conn.close(0u32.into(), b"done");
         r

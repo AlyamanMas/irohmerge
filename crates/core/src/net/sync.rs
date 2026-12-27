@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use automerge::sync::{Message as AmMessage, State as AmState, SyncDoc};
@@ -57,6 +58,19 @@ pub struct SyncContext {
 pub struct PeerInfo {
     pub name: String,
     pub collections: BTreeSet<Collection>,
+    /// Documents that are being reconciled (we know the peer's version differs).
+    pub pending_docs: usize,
+    /// Shared collections whose manifest the peer hasn't sent yet.
+    pub awaiting_manifests: usize,
+    /// When the last document change was exchanged in this session.
+    pub last_change: Option<SystemTime>,
+}
+
+impl PeerInfo {
+    /// Both devices have the same version of every shared document.
+    pub fn in_sync(&self) -> bool {
+        self.pending_docs == 0 && self.awaiting_manifests == 0
+    }
 }
 
 struct Session {
@@ -66,6 +80,9 @@ struct Session {
     theirs: BTreeSet<Collection>,
     active: BTreeSet<Collection>,
     states: HashMap<(Collection, DocId), AmState>,
+    /// Documents being reconciled, see [`PeerInfo::pending_docs`].
+    pending: HashSet<(Collection, DocId)>,
+    awaiting: BTreeSet<Collection>,
     info: watch::Sender<Option<PeerInfo>>,
 }
 
@@ -96,6 +113,8 @@ pub async fn run(ctx: SyncContext, conn: Connection, dialer: bool, info: watch::
         theirs: BTreeSet::new(),
         active: BTreeSet::new(),
         states: HashMap::new(),
+        pending: HashSet::new(),
+        awaiting: BTreeSet::new(),
         info,
         ctx,
     };
@@ -109,8 +128,15 @@ pub async fn run(ctx: SyncContext, conn: Connection, dialer: bool, info: watch::
         Some(Msg::Hello { name, collections }) => {
             debug!(peer = %peer.fmt_short(), %name, ?collections, "sync session started");
             s.theirs = collections.into_iter().collect();
-            s.info.send_replace(Some(PeerInfo { name, collections: s.theirs.clone() }));
+            s.info.send_replace(Some(PeerInfo {
+                name,
+                collections: s.theirs.clone(),
+                pending_docs: 0,
+                awaiting_manifests: 0,
+                last_change: None,
+            }));
             s.recompute_active()?;
+            s.publish(false);
         }
         Some(other) => bail!("expected Hello, got {other:?}"),
         None => bail!("peer closed the session before saying hello"),
@@ -120,11 +146,18 @@ pub async fn run(ctx: SyncContext, conn: Connection, dialer: bool, info: watch::
         loop {
             tokio::select! {
                 msg = in_rx.recv() => match msg {
-                    Some(m) => s.handle(m)?,
+                    Some(m) => {
+                        let changed = matches!(m, Msg::Sync { .. });
+                        s.handle(m)?;
+                        s.publish(changed);
+                    }
                     None => break,
                 },
                 ev = events.recv() => match ev {
-                    Ok(ev) => s.on_event(ev)?,
+                    Ok(ev) => {
+                        s.on_event(ev)?;
+                        s.publish(false);
+                    }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         // We missed events: resend all manifests to catch up.
                         warn!("sync session lagged by {n} events, resending manifests");
@@ -138,6 +171,7 @@ pub async fn run(ctx: SyncContext, conn: Connection, dialer: bool, info: watch::
                     if changed.is_err() { break; }
                     s.send(Msg::Collections(s.ours().into_iter().collect()));
                     s.recompute_active()?;
+                    s.publish(false);
                 }
                 _ = conn.closed() => break,
             }
@@ -180,6 +214,21 @@ impl Session {
         c
     }
 
+    /// Publish the session's progress. `changed`: a document change was just exchanged.
+    fn publish(&self, changed: bool) {
+        let (pending, awaiting) = (self.pending.len(), self.awaiting.len());
+        self.info.send_if_modified(|info| {
+            let Some(info) = info else { return false };
+            let before = (info.pending_docs, info.awaiting_manifests);
+            info.pending_docs = pending;
+            info.awaiting_manifests = awaiting;
+            if changed {
+                info.last_change = Some(SystemTime::now());
+            }
+            changed || before != (pending, awaiting)
+        });
+    }
+
     fn passwords_ready(&self) -> bool {
         self.active.contains(&Collection::Passwords) && self.ctx.passwords.vault().is_unlocked()
     }
@@ -191,9 +240,12 @@ impl Session {
         let added: Vec<_> = new.difference(&self.active).copied().collect();
         for removed in self.active.difference(&new) {
             self.states.retain(|(c, _), _| c != removed);
+            self.pending.retain(|(c, _)| c != removed);
+            self.awaiting.remove(removed);
         }
         self.active = new;
         for c in added {
+            self.awaiting.insert(c);
             self.send_manifest(c)?;
         }
         Ok(())
@@ -234,6 +286,7 @@ impl Session {
                 if !self.active.contains(&collection) {
                     return Ok(());
                 }
+                self.awaiting.remove(&collection);
                 let theirs: HashMap<DocId, [u8; 32]> = docs.into_iter().collect();
                 let ours: HashSet<DocId> = self.ctx.store.list(collection)?.into_iter().collect();
                 for (id, digest) in &theirs {
@@ -255,10 +308,22 @@ impl Session {
                 }
                 let msg = AmMessage::decode(&data).context("decoding sync message")?;
                 let state = self.states.entry((collection, doc)).or_default();
-                let reply = self.ctx.store.update(collection, &doc, Origin::Remote(self.peer), |d| {
+                let (reply, in_sync) = self.ctx.store.update(collection, &doc, Origin::Remote(self.peer), |d| {
                     d.sync().receive_sync_message(state, msg)?;
-                    Ok(d.sync().generate_sync_message(state))
+                    let reply = d.sync().generate_sync_message(state);
+                    let in_sync = state.their_heads.as_ref().is_some_and(|h| {
+                        let (mut theirs, mut ours) = (h.clone(), d.get_heads());
+                        theirs.sort();
+                        ours.sort();
+                        theirs == ours
+                    });
+                    Ok((reply, in_sync))
                 })?;
+                if in_sync {
+                    self.pending.remove(&(collection, doc));
+                } else {
+                    self.pending.insert((collection, doc));
+                }
                 if let Some(r) = reply {
                     self.send(Msg::Sync { collection, doc, data: r.encode() });
                 }
@@ -326,6 +391,7 @@ impl Session {
             // A document we don't have: an empty one asks the peer for everything.
             .or_else(|| automerge::AutoCommit::new().sync().generate_sync_message(state));
         if let Some(m) = msg {
+            self.pending.insert((collection, doc));
             self.send(Msg::Sync { collection, doc, data: m.encode() });
         }
         Ok(())

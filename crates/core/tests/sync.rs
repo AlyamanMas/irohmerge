@@ -166,8 +166,23 @@ async fn pair_and_reconnect_without_any_discovery() {
     let b = Node::start(cfg).await.unwrap();
     eventually("reconnected", || connected(&b) == 1).await;
     let st = b.status().unwrap();
-    assert_eq!(st.peers[0].direct, Some(true));
+    let conn = st.peers[0].connection.clone().expect("connection info");
+    assert_eq!(conn.kind, irohmerge_core::node::PathKind::Direct);
+    assert!(conn.remote.contains(':'), "{conn:?}");
+    // Nothing changed while b was down: the devices are in sync once reconnected.
+    eventually("in sync", || {
+        b.status().unwrap().peers[0].sync.as_ref().is_some_and(|s| s.in_sync && s.pending_docs == 0)
+    })
+    .await;
+    assert!(b.status().unwrap().peers[0].last_synced.is_some());
 
+    // While disconnected, the last time seen is remembered.
     a.shutdown().await;
+    eventually("disconnected", || connected(&b) == 0).await;
+    let p = b.status().unwrap().peers[0].clone();
+    assert!(p.connection.is_none() && p.sync.is_none());
+    let seen = p.last_seen.expect("last seen");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    assert!(now - seen < 30_000, "{seen} vs {now}");
     b.shutdown().await;
 }
