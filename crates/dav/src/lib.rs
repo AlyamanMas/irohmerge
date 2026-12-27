@@ -539,14 +539,18 @@ fn put(ctx: &Ctx, headers: &HeaderMap, t: &Target, body: &str) -> Result<Respons
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.trim() == "*");
     let existed = ctx.dav.find(*kind, book, item)?.is_some();
-    let etag = ctx.dav.put(*kind, book, item, body, if_match.filter(|m| *m != "*"), if_none_match, ORIGIN)?;
+    if if_match.is_some_and(|m| m.trim() == "*") && !existed {
+        return Ok(response(StatusCode::PRECONDITION_FAILED, "no such item"));
+    }
+    let etag = ctx.dav.put(*kind, book, item, body, if_match.filter(|m| m.trim() != "*"), if_none_match, ORIGIN)?;
     let mut r = response(if existed { StatusCode::NO_CONTENT } else { StatusCode::CREATED }, "");
     r.headers_mut().insert(header::ETAG, HeaderValue::from_str(&format!("\"{etag}\""))?);
     Ok(r)
 }
 
 fn delete(ctx: &Ctx, headers: &HeaderMap, t: &Target) -> Result<Response> {
-    let if_match = headers.get(header::IF_MATCH).and_then(|v| v.to_str().ok());
+    // `If-Match: *` only asks that the item exists, which deleting checks anyway.
+    let if_match = headers.get(header::IF_MATCH).and_then(|v| v.to_str().ok()).filter(|m| m.trim() != "*");
     match t {
         Target::Item(k, b, i) => {
             ctx.dav.delete_item(*k, b, i, if_match, ORIGIN)?;

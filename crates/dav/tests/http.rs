@@ -126,7 +126,26 @@ async fn caldav_client_flow() {
         .await;
     assert_eq!(st, StatusCode::MULTI_STATUS);
     assert!(!body.contains("ev-1.ics"));
-    s.req("DELETE", "/dav/calendars/default/ev-1.ics", None, "").await;
+    // `If-Match: *` means "if it exists".
+    let r = s
+        .client
+        .put(format!("{}/dav/calendars/default/new.ics", s.base))
+        .basic_auth("me", Some("pw"))
+        .header("If-Match", "*")
+        .body(EV.replace("ev-1", "new"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED);
+    let r = s
+        .client
+        .delete(format!("{}/dav/calendars/default/ev-1.ics", s.base))
+        .basic_auth("me", Some("pw"))
+        .header("If-Match", "*")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
     let (st, _, _) = s
         .req("REPORT", "/dav/calendars/default/", Some("1"), &format!(r#"<d:sync-collection xmlns:d="DAV:"><d:sync-token>{token}</d:sync-token><d:prop><d:getetag/></d:prop></d:sync-collection>"#))
         .await;
