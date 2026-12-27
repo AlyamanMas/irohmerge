@@ -187,8 +187,10 @@ impl Store {
                 cache.remove(&(c, *id));
                 return r;
             }
-            if changed {
-                self.persist(c, id, doc)?;
+            if changed && let Err(e) = self.persist(c, id, doc) {
+                // Same for a change that couldn't be saved: memory must match the disk.
+                cache.remove(&(c, *id));
+                return Err(e);
             }
         }
         if changed {
