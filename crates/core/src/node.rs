@@ -288,7 +288,12 @@ impl Node {
                 s
             }
         };
-        group::add_member(&store, &me, &cfg.device_name, ORIGIN)?;
+        if group::member(&store, &me)?.is_some_and(|m| m.removed) {
+            // Still start, so local data stays usable; the device can join a group again.
+            warn!("this device was removed from its group");
+        } else {
+            group::add_member(&store, &me, &cfg.device_name, ORIGIN)?;
+        }
 
         let book = iroh::address_lookup::MemoryLookup::new();
         for (key, value) in store.kv_scan(ADDRS_TABLE, "")? {
@@ -488,7 +493,17 @@ impl Node {
             )
             .await
             .context("could not reach the other device")?;
-        let grant = pairing::join(&conn, &code, &self.inner.cfg.device_name).await?;
+        let grant = match pairing::join(&conn, &code, &self.inner.cfg.device_name).await {
+            Ok(g) => g,
+            Err(e) => {
+                if let Some(iroh::endpoint::ConnectionError::ApplicationClosed(c)) = conn.close_reason()
+                    && &c.reason[..] == REMOVED_REASON
+                {
+                    bail!("this device was removed from that group and can't join it again (reset irohmerge on this device to pair it as a new one)");
+                }
+                return Err(e);
+            }
+        };
         self.inner.remember_addrs(&conn);
         conn.close(0u32.into(), b"paired");
 
@@ -499,6 +514,10 @@ impl Node {
         for (_, s) in self.inner.sessions.lock().unwrap().drain() {
             s.conn.close(0u32.into(), b"left group");
         }
+        // Forget the old group's members (and whether this device was removed from it), so
+        // they aren't merged into the new group's list.
+        self.inner.store.purge_local(Collection::Group, &group::group_doc())?;
+        group::add_member(&self.inner.store, &me, &self.inner.cfg.device_name, ORIGIN)?;
         group::add_member(&self.inner.store, &code.inviter, &grant.inviter_name, ORIGIN)?;
         for (id, name) in &grant.members {
             if *id != me {
@@ -1004,6 +1023,9 @@ struct SyncHandler(Arc<Inner>);
 #[derive(Debug)]
 struct PairHandler(Arc<Inner>);
 
+/// Close reason when a removed device tries to pair again.
+const REMOVED_REASON: &[u8] = b"removed from this group";
+
 impl std::fmt::Debug for Inner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("NodeInner")
@@ -1036,6 +1058,14 @@ impl ProtocolHandler for PairHandler {
             conn.close(1u32.into(), b"no pairing invitation");
             return Ok(());
         };
+        // A removed device never gets the group secret again. The code stays valid for
+        // the device it was meant for.
+        if group::member(&inner.store, &peer).ok().flatten().is_some_and(|m| m.removed) {
+            info!(device = %format_device_id(&peer), "refusing to pair a removed device");
+            *inner.invite.lock().unwrap() = Some(invite);
+            conn.close(1u32.into(), REMOVED_REASON);
+            return Ok(());
+        }
         let me = inner.me();
         let result = pairing::serve(&conn, &invite, || {
             let members = group::members(&inner.store)

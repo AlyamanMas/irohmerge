@@ -113,9 +113,32 @@ async fn pair_sync_and_remove() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(note_value(&b, &id3), None);
 
+    // A removed device can't pair again; the code still works for another device.
+    let invite = a.invite();
+    let err = b.join(&invite.code, true).await.unwrap_err().to_string();
+    assert!(err.contains("removed"), "{err}");
+    assert_eq!(c.join(&invite.code, false).await.unwrap(), "alpha");
+
+    // A device that learned it was removed still starts...
+    irohmerge_core::model::group::remove_member(b.store(), &b.device_id(), Origin::Local("test")).unwrap();
+    b.shutdown().await;
+    drop(b);
+    let b = node(&dir, "beta", &lookup).await;
+    // ...and can join another group, without bringing the old group's members along.
+    let d = node(&dir, "delta", &lookup).await;
+    assert_eq!(b.join(&d.invite().code, true).await.unwrap(), "delta");
+    eventually("connected to delta", || connected(&b) == 1 && connected(&d) == 1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for n in [&b, &d] {
+        let mut names: Vec<_> = n.status().unwrap().peers.iter().map(|p| p.name.clone()).collect();
+        names.sort();
+        assert!(names == ["beta"] || names == ["delta"], "{names:?}");
+    }
+
     a.shutdown().await;
     b.shutdown().await;
     c.shutdown().await;
+    d.shutdown().await;
 }
 
 fn tracing_subscriber_init() -> Option<()> {
