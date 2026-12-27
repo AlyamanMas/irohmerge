@@ -1,10 +1,10 @@
 //! A running irohmerge node: the iroh endpoint, sync sessions with paired devices, pairing,
 //! and the local store and vault.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -19,6 +19,8 @@ use crate::crypto::SecretKey32;
 use crate::ids::{Collection, DeviceId, format_device_id};
 use crate::model::group;
 use crate::model::passwords::Passwords;
+use crate::net::files::{FILES_ALPN, Files, TransferInfo};
+use crate::net::forward::{FORWARD_ALPN, ForwardInfo, ForwardSpec, Forwards};
 use crate::net::pairing::{self, GroupGrant, Invite, PAIR_ALPN};
 use crate::net::sync::{self, PeerInfo, SYNC_ALPN, SyncContext};
 use crate::store::{Origin, Store};
@@ -91,6 +93,10 @@ pub struct NodeConfig {
     pub n0_discovery: bool,
     /// User collections this device carries.
     pub collections: BTreeSet<Collection>,
+    /// Where files received from other devices are saved (`None`: refuse files).
+    pub files_dir: Option<PathBuf>,
+    /// Services other devices may forward ports to: name -> `host:port`.
+    pub exposed: BTreeMap<String, String>,
     /// For tests: an in-memory address book shared by nodes, replacing all other discovery.
     pub test_lookup: Option<iroh::address_lookup::MemoryLookup>,
 }
@@ -105,6 +111,8 @@ impl NodeConfig {
             port: None,
             n0_discovery: true,
             collections: Collection::USER.into_iter().collect(),
+            files_dir: None,
+            exposed: BTreeMap::new(),
             test_lookup: None,
         }
     }
@@ -213,6 +221,8 @@ struct Inner {
     /// Addresses of paired devices learned from pairing and from connections, so they can
     /// be reached even without any discovery service.
     book: iroh::address_lookup::MemoryLookup,
+    files: Arc<Files>,
+    forwards: Arc<Forwards>,
 }
 
 pub struct Node {
@@ -286,6 +296,8 @@ impl Node {
                 book.add_endpoint_info(addr_from_strings(id.0, &addrs));
             }
         }
+        let files = Files::new(store.clone(), cfg.files_dir.clone())?;
+        let forwards = Forwards::new(cfg.exposed.clone());
         let endpoint = build_endpoint(&cfg, secret_key, &book).await?;
         info!(device = %format_device_id(&me), "node started");
 
@@ -305,6 +317,8 @@ impl Node {
             kick: Notify::new(),
             next_session: AtomicU64::new(1),
             book,
+            files,
+            forwards,
             cfg,
         });
         inner.refresh_collections();
@@ -312,11 +326,14 @@ impl Node {
         let router = Router::builder(endpoint)
             .accept(SYNC_ALPN, SyncHandler(inner.clone()))
             .accept(PAIR_ALPN, PairHandler(inner.clone()))
+            .accept(FILES_ALPN, FilesHandler(inner.clone()))
+            .accept(FORWARD_ALPN, ForwardHandler(inner.clone()))
             .spawn();
 
         let tasks = vec![
             tokio::spawn(dial_loop(inner.clone())),
             tokio::spawn(maintenance_loop(inner.clone())),
+            tokio::spawn(files_loop(inner.clone())),
         ];
         Ok(Node { inner, router, tasks })
     }
@@ -506,6 +523,110 @@ impl Node {
         Ok(())
     }
 
+    /// Find a paired device by id or by (unique, case-insensitive) name.
+    pub fn resolve_device(&self, query: &str) -> Result<DeviceId> {
+        let me = self.device_id();
+        let members: Vec<_> = group::members(&self.inner.store)?
+            .into_iter()
+            .filter(|m| !m.removed && m.id != me)
+            .collect();
+        if let Ok(id) = crate::ids::parse_device_id(query) {
+            if members.iter().any(|m| m.id == id) {
+                return Ok(id);
+            }
+            bail!("{query} is not a paired device");
+        }
+        let q = query.trim().to_lowercase();
+        let found: Vec<_> = members.iter().filter(|m| m.name.to_lowercase() == q).collect();
+        match found.as_slice() {
+            [m] => Ok(m.id),
+            [] => bail!("no paired device named {query:?}"),
+            _ => bail!("several devices are named {query:?}; use the device id"),
+        }
+    }
+
+    // ---- files ----
+
+    /// Queue files or folders to send to a paired device. They are sent when it is
+    /// connected, also after restarts. `delete_after`: the paths are temporary copies to
+    /// delete once sent.
+    pub fn send_files(&self, peer: &DeviceId, paths: &[PathBuf], delete_after: bool) -> Result<usize> {
+        if !group::is_active_member(&self.inner.store, peer)? || *peer == self.device_id() {
+            bail!("not a paired device");
+        }
+        self.inner.files.enqueue(peer, paths, delete_after)
+    }
+
+    pub fn transfers(&self) -> Vec<TransferInfo> {
+        self.inner.files.list()
+    }
+
+    pub fn cancel_transfer(&self, id: &str) -> Result<()> {
+        self.inner.files.cancel(id)
+    }
+
+    pub fn clear_transfers(&self) {
+        self.inner.files.clear_finished()
+    }
+
+    /// Transfers that started, finished or failed.
+    pub fn subscribe_transfers(&self) -> tokio::sync::broadcast::Receiver<TransferInfo> {
+        self.inner.files.subscribe()
+    }
+
+    pub fn files_dir(&self) -> Option<PathBuf> {
+        self.inner.files.dir()
+    }
+
+    pub fn set_files_dir(&self, dir: Option<PathBuf>) {
+        self.inner.files.set_dir(dir)
+    }
+
+    // ---- port forwarding ----
+
+    pub fn exposed(&self) -> BTreeMap<String, String> {
+        self.inner.forwards.exposed()
+    }
+
+    pub fn set_exposed(&self, exposed: BTreeMap<String, String>) {
+        self.inner.forwards.set_exposed(exposed)
+    }
+
+    /// The services a paired device exposes (it must be reachable).
+    pub async fn remote_services(&self, peer: &DeviceId) -> Result<Vec<String>> {
+        self.inner.forwards.remote_services(&self.dialer(), *peer).await
+    }
+
+    /// Forward a local port to a service of a paired device.
+    pub async fn add_forward(&self, spec: ForwardSpec, persistent: bool) -> Result<ForwardInfo> {
+        if !group::is_active_member(&self.inner.store, &spec.device)? || spec.device == self.device_id() {
+            bail!("not a paired device");
+        }
+        self.inner.forwards.add(Arc::new(self.dialer()), spec, persistent).await
+    }
+
+    pub fn remove_forward(&self, id: u64) -> Result<()> {
+        self.inner.forwards.remove(id)
+    }
+
+    pub fn forwards(&self) -> Vec<ForwardInfo> {
+        self.inner.forwards.list()
+    }
+
+    /// The running forwards and whether each is persistent.
+    pub fn forward_specs(&self) -> Vec<(ForwardSpec, bool)> {
+        self.inner.forwards.specs()
+    }
+
+    /// Stop forwards; with `persistent` false only those added at runtime.
+    pub fn remove_forwards(&self, persistent: bool) {
+        self.inner.forwards.remove_all(persistent)
+    }
+
+    fn dialer(&self) -> NodeDialer {
+        NodeDialer(Arc::downgrade(&self.inner))
+    }
+
     pub fn rename(&self, name: &str) -> Result<()> {
         group::add_member(&self.inner.store, &self.device_id(), name, ORIGIN)
     }
@@ -568,6 +689,7 @@ impl Node {
         for t in &self.tasks {
             t.abort();
         }
+        self.inner.forwards.remove_all(true);
         if let Err(e) = self.router.shutdown().await {
             warn!("router shutdown: {e}");
         }
@@ -604,7 +726,7 @@ async fn build_endpoint(cfg: &NodeConfig, secret_key: iroh::SecretKey, book: &ir
     };
     b = b
         .secret_key(secret_key)
-        .alpns(vec![SYNC_ALPN.to_vec(), PAIR_ALPN.to_vec()])
+        .alpns(vec![SYNC_ALPN.to_vec(), PAIR_ALPN.to_vec(), FILES_ALPN.to_vec(), FORWARD_ALPN.to_vec()])
         .address_lookup(book.clone());
     if let Some(port) = cfg.port {
         b = b
@@ -736,6 +858,8 @@ impl Inner {
         };
         self.remember_addrs(&conn);
         self.record_time(SEEN_TABLE, &peer);
+        // Files may be waiting for this device.
+        self.files.kick.notify_one();
         // Record progress as it happens, so it survives crashes and restarts.
         let mut watch = info.subscribe();
         let recorder = {
@@ -768,6 +892,110 @@ impl Inner {
         self.unregister(&peer, id);
         conn.close(0u32.into(), b"done");
         r
+    }
+}
+
+/// Connects to peers for port forwarding.
+struct NodeDialer(Weak<Inner>);
+
+impl crate::net::forward::Dialer for NodeDialer {
+    fn connect(&self, peer: DeviceId) -> futures::future::BoxFuture<'_, Result<Connection>> {
+        Box::pin(async move {
+            let inner = self.0.upgrade().context("irohmerge is shutting down")?;
+            if !group::is_active_member(&inner.store, &peer)? {
+                bail!("not a paired device");
+            }
+            inner
+                .endpoint
+                .connect(peer, FORWARD_ALPN)
+                .await
+                .context("can't reach the device")
+        })
+    }
+
+    fn secret(&self) -> Vec<u8> {
+        self.0
+            .upgrade()
+            .map(|i| i.group_secret.read().unwrap().as_bytes().to_vec())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug)]
+struct FilesHandler(Arc<Inner>);
+#[derive(Debug)]
+struct ForwardHandler(Arc<Inner>);
+
+impl Inner {
+    /// Only group members may use the files and forwarding protocols.
+    fn accept_member(&self, conn: &Connection) -> bool {
+        let ok = group::is_active_member(&self.store, &conn.remote_id()).unwrap_or(false);
+        if !ok {
+            conn.close(1u32.into(), b"not a member");
+        }
+        ok
+    }
+
+    fn secret_vec(&self) -> Vec<u8> {
+        self.group_secret.read().unwrap().as_bytes().to_vec()
+    }
+}
+
+impl ProtocolHandler for FilesHandler {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        if self.0.accept_member(&conn) {
+            let (inner, peer) = (self.0.clone(), conn.remote_id());
+            let allowed = move || group::is_active_member(&inner.store, &peer).unwrap_or(false);
+            self.0.files.clone().serve(conn, self.0.secret_vec(), allowed).await;
+        }
+        Ok(())
+    }
+}
+
+impl ProtocolHandler for ForwardHandler {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        if self.0.accept_member(&conn) {
+            let (inner, peer) = (self.0.clone(), conn.remote_id());
+            let allowed = move || group::is_active_member(&inner.store, &peer).unwrap_or(false);
+            self.0.forwards.clone().serve(conn, self.0.secret_vec(), allowed).await;
+        }
+        Ok(())
+    }
+}
+
+/// Send queued files to devices that are connected.
+async fn files_loop(inner: Arc<Inner>) {
+    loop {
+        let peers = inner.files.peers_with_outgoing().unwrap_or_default();
+        for peer in peers {
+            let connected = inner
+                .sessions
+                .lock()
+                .unwrap()
+                .get(&peer)
+                .is_some_and(|s| s.conn.close_reason().is_none());
+            if !connected || !group::is_active_member(&inner.store, &peer).unwrap_or(false) {
+                continue;
+            }
+            if !inner.files.begin_sending(peer) {
+                continue;
+            }
+            let inner = inner.clone();
+            tokio::spawn(async move {
+                match inner.endpoint.connect(peer, FILES_ALPN).await {
+                    Ok(conn) => {
+                        inner.files.send_queued(peer, &conn, &inner.secret_vec()).await;
+                        conn.close(0u32.into(), b"done");
+                    }
+                    Err(e) => debug!(peer = %peer.fmt_short(), "connecting to send files: {e:#}"),
+                }
+                inner.files.end_sending(&peer);
+            });
+        }
+        tokio::select! {
+            _ = inner.files.kick.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+        }
     }
 }
 
@@ -932,6 +1160,8 @@ async fn maintenance_loop(inner: Arc<Inner>) {
                         if let Some(s) = sessions.remove(&m.id) {
                             s.conn.close(0u32.into(), b"removed");
                         }
+                        let (fwd, id) = (inner.forwards.clone(), m.id);
+                        tokio::spawn(async move { fwd.forget_peer(&id).await });
                     }
                 }
                 inner.kick.notify_one();
