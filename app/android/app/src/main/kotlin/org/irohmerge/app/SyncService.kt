@@ -29,6 +29,7 @@ class SyncService : Service() {
     companion object {
         private const val TAG = "irohmerge"
         private const val CHANNEL = "sync"
+        private const val FILES_CHANNEL = "files"
         private const val NOTIFICATION_ID = 1
 
         fun start(context: Context) {
@@ -38,6 +39,7 @@ class SyncService : Service() {
     }
 
     @Volatile private var running = false
+    private var nextFileNotification = 1000
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -47,6 +49,9 @@ class SyncService : Service() {
         if (Build.VERSION.SDK_INT >= 26) {
             nm.createNotificationChannel(
                 NotificationChannel(CHANNEL, getString(R.string.channel_sync), NotificationManager.IMPORTANCE_MIN)
+            )
+            nm.createNotificationChannel(
+                NotificationChannel(FILES_CHANNEL, getString(R.string.channel_files), NotificationManager.IMPORTANCE_DEFAULT)
             )
         }
         val notification = notification(getString(R.string.sync_starting))
@@ -64,6 +69,7 @@ class SyncService : Service() {
                 try {
                     Native.start(this)
                     update()
+                    thread(name = "irohmerge-files", isDaemon = true) { watchReceived() }
                     watchChanges()
                 } catch (e: Exception) {
                     Log.e(TAG, "starting irohmerge failed", e)
@@ -108,6 +114,41 @@ class SyncService : Service() {
             return
         }
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(text))
+    }
+
+    /** Show a notification when files arrive from another device. */
+    private fun watchReceived() {
+        while (running) {
+            val files = try {
+                Native.array("waitForReceived", JSONObject().put("timeoutMs", 60_000))
+            } catch (e: Exception) {
+                Thread.sleep(5_000)
+                continue
+            }
+            if (files.length() == 0) continue
+            val first = files.getJSONObject(0)
+            val from = first.optString("from").ifEmpty { getString(R.string.another_device) }
+            val title = if (files.length() == 1) {
+                getString(R.string.received_file, first.optString("name"), from)
+            } else {
+                resources.getQuantityString(R.plurals.received_files, files.length(), files.length(), from)
+            }
+            val text = if (files.length() == 1) first.optString("path") else
+                (0 until files.length()).joinToString(", ") { files.getJSONObject(it).optString("name") }
+            val open = PendingIntent.getActivity(
+                this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+            )
+            val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, FILES_CHANNEL) else Notification.Builder(this)
+            val n = builder
+                .setSmallIcon(R.drawable.ic_sync)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setStyle(Notification.BigTextStyle().bigText(text))
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .build()
+            getSystemService(NotificationManager::class.java).notify(nextFileNotification++, n)
+        }
     }
 
     /** Ask Android to run our sync adapters whenever contacts/calendars change remotely. */

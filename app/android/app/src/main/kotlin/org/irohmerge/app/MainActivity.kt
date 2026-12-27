@@ -5,9 +5,12 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.os.PowerManager
+import android.provider.OpenableColumns
 import android.provider.Settings
+import android.util.Log
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -16,13 +19,83 @@ import kotlin.concurrent.thread
 
 class MainActivity : FlutterActivity() {
     private var pendingPermission: ((Boolean) -> Unit)? = null
+    private var channel: MethodChannel? = null
+    /** Copies of files shared from other apps, waiting for the Dart side. */
+    private val shared = mutableListOf<String>()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) receiveShare(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        receiveShare(intent)
+    }
+
+    /** Copy files shared with "Share → irohmerge" so they can be sent (content URIs are only
+     * readable for a while, and by this app). */
+    private fun receiveShare(intent: Intent?) {
+        val uris: List<Uri> = when (intent?.action) {
+            Intent.ACTION_SEND -> listOfNotNull(
+                if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                else @Suppress("DEPRECATION") intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            )
+            Intent.ACTION_SEND_MULTIPLE ->
+                (if (Build.VERSION.SDK_INT >= 33) intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                else @Suppress("DEPRECATION") intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)) ?: emptyList()
+            else -> return
+        }
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT)
+        if (uris.isEmpty() && text == null) return
+        val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)
+        thread(name = "irohmerge-share") {
+            val copies = mutableListOf<String>()
+            for (uri in uris) {
+                try {
+                    copies.add(copyShared(uri))
+                } catch (e: Exception) {
+                    Log.w("irohmerge", "can't read shared $uri", e)
+                }
+            }
+            // Shared text (e.g. a link) without a file: send it as a text file.
+            if (uris.isEmpty() && text != null) {
+                val name = (subject ?: "Shared text").replace(Regex("[/\\\\:*?\"<>|]"), "_").take(80) + ".txt"
+                val f = java.io.File(outboxDir(), name)
+                f.writeText(text)
+                copies.add(f.absolutePath)
+            }
+            synchronized(shared) { shared.addAll(copies) }
+            runOnUiThread { channel?.invokeMethod("shared", null) }
+        }
+    }
+
+    private fun outboxDir(): java.io.File {
+        val dir = java.io.File(cacheDir, "outbox/${System.nanoTime()}")
+        dir.mkdirs()
+        return dir
+    }
+
+    private fun copyShared(uri: Uri): String {
+        var name: String? = null
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) name = c.getString(0)
+        }
+        val safe = (name ?: uri.lastPathSegment ?: "file").substringAfterLast('/').ifEmpty { "file" }
+        val out = java.io.File(outboxDir(), safe)
+        contentResolver.openInputStream(uri)!!.use { input -> out.outputStream().use { input.copyTo(it) } }
+        return out.absolutePath
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         // Before the Dart side can start the node.
         Native.attach(this)
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "org.irohmerge/platform").setMethodCallHandler { call, result ->
+        val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "org.irohmerge/platform")
+        channel = ch
+        ch.setMethodCallHandler { call, result ->
             when (call.method) {
+                "takeSharedFiles" -> result.success(synchronized(shared) { shared.toList().also { shared.clear() } })
                 "startService" -> {
                     requestNotifications()
                     SyncService.start(this)
