@@ -79,10 +79,41 @@ void clearTransfers() => RustLib.instance.api.crateApiClearTransfers();
 Future<List<String>> remoteServices({required String deviceId}) =>
     RustLib.instance.api.crateApiRemoteServices(deviceId: deviceId);
 
-/// Stop a forward added from the command line (forwards from the settings are removed by
-/// editing the settings).
+/// Forward a local port (`port` or `host:port`) until irohmerge stops, without saving it
+/// in the settings (for settings that can't be edited, e.g. managed by NixOS).
+Future<ForwardView> addRuntimeForward({
+  required String deviceId,
+  required String service,
+  required String listen,
+}) => RustLib.instance.api.crateApiAddRuntimeForward(
+  deviceId: deviceId,
+  service: service,
+  listen: listen,
+);
+
+/// Stop a forward added at runtime (forwards from the settings are removed by editing
+/// the settings).
 void removeForward({required BigInt id}) =>
     RustLib.instance.api.crateApiRemoveForward(id: id);
+
+/// Import a KeePass (.kdbx), vCard (.vcf) or iCalendar (.ics) file. `password` opens
+/// KeePass files. Returns a summary for the user.
+Future<String> importFile({required String path, String? password}) =>
+    RustLib.instance.api.crateApiImportFile(path: path, password: password);
+
+/// Export "passwords" (KeePass, protected by `password`), "contacts" (.vcf) or
+/// "calendars" (.ics) to `path`. Returns the number of items.
+Future<int> exportFile({
+  required String kind,
+  required String path,
+  String? password,
+  required bool overwrite,
+}) => RustLib.instance.api.crateApiExportFile(
+  kind: kind,
+  path: path,
+  password: password,
+  overwrite: overwrite,
+);
 
 Future<void> vaultSetup({required String passphrase}) =>
     RustLib.instance.api.crateApiVaultSetup(passphrase: passphrase);

@@ -412,11 +412,58 @@ pub async fn remote_services(device_id: String) -> Result<Vec<String>> {
     }
 }
 
-/// Stop a forward added from the command line (forwards from the settings are removed by
-/// editing the settings).
+/// Forward a local port (`port` or `host:port`) until irohmerge stops, without saving it
+/// in the settings (for settings that can't be edited, e.g. managed by NixOS).
+pub async fn add_runtime_forward(device_id: String, service: String, listen: String) -> Result<ForwardView> {
+    match call(Request::AddForward { device: device_id.clone(), service, listen }).await? {
+        Reply::Forward(f) => Ok(ForwardView {
+            id: f.id,
+            device_name: String::new(),
+            device_id: f.device,
+            service: f.service,
+            listen: f.listen,
+            persistent: f.persistent,
+            connections: f.connections as u32,
+            total: f.total,
+            error: f.error,
+        }),
+        r => Err(unexpected(r)),
+    }
+}
+
+/// Stop a forward added at runtime (forwards from the settings are removed by editing
+/// the settings).
 #[frb(sync)]
 pub fn remove_forward(id: u64) -> Result<()> {
     ok(call_blocking(Request::RemoveForward { id })?)
+}
+
+// ---- import and export ----
+
+/// Import a KeePass (.kdbx), vCard (.vcf) or iCalendar (.ics) file. `password` opens
+/// KeePass files. Returns a summary for the user.
+pub async fn import_file(path: String, password: Option<String>) -> Result<String> {
+    let password = password.map(Secret::new);
+    match call(Request::Import { path: PathBuf::from(path), password, keyfile: None }).await? {
+        Reply::Imported { summary } => Ok(summary),
+        r => Err(unexpected(r)),
+    }
+}
+
+/// Export "passwords" (KeePass, protected by `password`), "contacts" (.vcf) or
+/// "calendars" (.ics) to `path`. Returns the number of items.
+pub async fn export_file(kind: String, path: String, password: Option<String>, overwrite: bool) -> Result<u32> {
+    let kind = match kind.as_str() {
+        "passwords" => irohmerge_ipc::DataKind::Passwords,
+        "contacts" => irohmerge_ipc::DataKind::Contacts,
+        "calendars" => irohmerge_ipc::DataKind::Calendars,
+        other => bail!("unknown kind {other}"),
+    };
+    let password = password.map(Secret::new);
+    match call(Request::Export { kind, path: PathBuf::from(path), password, keyfile: None, overwrite }).await? {
+        Reply::Exported { count } => Ok(count as u32),
+        r => Err(unexpected(r)),
+    }
 }
 
 // ---- password vault ----

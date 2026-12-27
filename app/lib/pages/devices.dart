@@ -180,7 +180,7 @@ class _DeviceSheet extends StatelessWidget {
             FilledButton.tonalIcon(
               icon: const Icon(Icons.upload_file),
               label: const Text('Send files'),
-              onPressed: () => sendFilesFlow(context, p),
+              onPressed: () => sendFilesFlow(context, device: p),
             ),
             FilledButton.tonalIcon(
               icon: const Icon(Icons.swap_horiz),

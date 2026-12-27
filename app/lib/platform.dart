@@ -87,6 +87,22 @@ class Glue {
     return [for (var i = 0; i + 1 < hex.length; i += 2) int.parse(hex.substring(i, i + 2), radix: 16)];
   }
 
+  // ---- Android: files shared from other apps ----
+
+  /// Copies of files shared with "Share → irohmerge", to send (and delete once sent).
+  static Future<List<String>> takeSharedFiles() async {
+    if (!Platform.isAndroid) return [];
+    return (await _channel.invokeListMethod<String>('takeSharedFiles')) ?? [];
+  }
+
+  /// Calls [onShared] when files are shared while the app runs.
+  static void listenForShares(void Function() onShared) {
+    if (!Platform.isAndroid) return;
+    _channel.setMethodCallHandler((call) async {
+      if (call.method == 'shared') onShared();
+    });
+  }
+
   // ---- Android: storage, system contacts/calendars, battery ----
 
   static Future<bool> hasAllFilesAccess() async {
@@ -150,8 +166,8 @@ class PickedFiles {
 }
 
 /// Let the user pick files to send.
-Future<PickedFiles> pickFilesToSend() async {
-  final files = await FilePicker.pickFiles(dialogTitle: 'Files to send');
+Future<PickedFiles> pickFilesToSend({String title = 'Files to send'}) async {
+  final files = await FilePicker.pickFiles(dialogTitle: title);
   final paths = <String>[];
   final temporary = <String>[];
   Directory? outbox;

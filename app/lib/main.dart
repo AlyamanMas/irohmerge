@@ -67,6 +67,32 @@ class Shell extends StatefulWidget {
 class _ShellState extends State<Shell> {
   int _index = 0;
 
+  @override
+  void initState() {
+    super.initState();
+    // Android: files shared from other apps ("Share → irohmerge").
+    Glue.listenForShares(_sendShared);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _sendShared());
+  }
+
+  Future<void> _sendShared() async {
+    final files = await Glue.takeSharedFiles();
+    if (files.isEmpty || !mounted) return;
+    final state = AppScope.of(context);
+    // Wait until irohmerge runs.
+    for (var i = 0; i < 100 && state.status == null && mounted; i++) {
+      await Future.delayed(const Duration(milliseconds: 200));
+    }
+    if (!mounted) return;
+    if (state.status?.peers.isEmpty ?? true) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Pair a device first to send files to it.')));
+      return;
+    }
+    setState(() => _index = Pages.transfers);
+    await sendFilesFlow(context, files: PickedFiles([], files));
+  }
+
   static const _destinations = [
     (icon: Icons.sync_outlined, selected: Icons.sync, label: 'Overview'),
     (icon: Icons.devices_outlined, selected: Icons.devices, label: 'Devices'),

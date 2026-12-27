@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../main.dart';
+import 'import_export.dart';
 import '../platform.dart';
 import '../src/rust/api.dart' as rust;
 import '../state.dart';
@@ -327,6 +328,8 @@ class _SettingsPageState extends State<SettingsPage> {
                 onPressed: () => setState(() => _d.forwards.removeAt(i)),
               ),
             ),
+          header('Import and export'),
+          const ImportExportSection(),
           header('Network'),
           RadioGroup<String>(
             groupValue: _d.relayMode,

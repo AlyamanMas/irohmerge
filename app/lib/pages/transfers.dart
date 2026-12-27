@@ -205,7 +205,12 @@ Future<void> _removeForward(BuildContext context, rust.ForwardView f) async {
   try {
     if (f.persistent) {
       // Forwards from the settings: remove the entry there.
-      final s = state.settings;
+      final page = state.settingsPage;
+      if (!page.editable) {
+        if (context.mounted) _snack(context, 'This forward is configured in ${page.location}; remove it there.');
+        return;
+      }
+      final s = page.settings;
       final kept = s.forwards
           .where((c) => !(c.service == f.service &&
               _sameDevice(c.device, f) &&
@@ -281,12 +286,12 @@ Future<rust.PeerView?> _chooseDevice(BuildContext context, String title) async {
   );
 }
 
-/// Pick files and queue them for a device (asks which one if not given).
-Future<void> sendFilesFlow(BuildContext context, [rust.PeerView? device]) async {
-  device ??= await _chooseDevice(context, 'Send files to');
+/// Pick files (unless given) and queue them for a device (asks which one if not given).
+Future<void> sendFilesFlow(BuildContext context, {rust.PeerView? device, PickedFiles? files}) async {
+  device ??= await _chooseDevice(context, files == null ? 'Send files to' : 'Send ${_count(files)} to');
   if (device == null || !context.mounted) return;
   try {
-    final picked = await pickFilesToSend();
+    final picked = files ?? await pickFilesToSend();
     if (picked.isEmpty) return;
     final n = await sendPicked(device.id, picked);
     if (context.mounted) {
@@ -300,6 +305,8 @@ Future<void> sendFilesFlow(BuildContext context, [rust.PeerView? device]) async 
   }
 }
 
+String _count(PickedFiles f) => plural(f.paths.length + f.temporary.length, 'file');
+
 /// Forward a local port to a service of a device; saved in the settings.
 Future<void> forwardPortFlow(BuildContext context, [rust.PeerView? device]) async {
   device ??= await _chooseDevice(context, 'Forward a port to');
@@ -312,7 +319,18 @@ Future<void> forwardPortFlow(BuildContext context, [rust.PeerView? device]) asyn
   if (picked == null) return;
   final (service, listen) = picked;
   try {
-    final s = state.settings;
+    final page = state.settingsPage;
+    if (!page.editable) {
+      // Settings managed elsewhere (NixOS): forward until the daemon restarts.
+      final f = await rust.addRuntimeForward(deviceId: device.id, service: service, listen: listen);
+      state.refresh();
+      if (context.mounted) {
+        _snack(context, 'Forwarding ${f.listen} to $service on ${device.name} until the daemon restarts '
+            '(add it to the daemon\'s configuration to keep it)');
+      }
+      return;
+    }
+    final s = page.settings;
     await state.applySettings(_withForwards(s, [
       ...s.forwards,
       rust.ForwardConfig(device: device.id, service: service, listen: listen),
