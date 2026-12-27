@@ -247,7 +247,7 @@ impl Forwards {
             Request::Open { service } => {
                 let target = self.exposed.read().unwrap().get(&service).cloned();
                 let Some(target) = target else {
-                    tx.send(&Reply::Error(format!("this device doesn't expose a service named {service:?}"))).await?;
+                    tx.send(&Reply::Error(format!("the device doesn't expose a service named {service:?}"))).await?;
                     return Ok(());
                 };
                 let tcp = match TcpStream::connect(&target).await {

@@ -243,7 +243,7 @@ impl Files {
 
     /// Cancel a transfer (queued, running, or being received).
     pub fn cancel(&self, id: &str) -> Result<()> {
-        let id = parse_id(id)?;
+        let id = self.resolve(id)?;
         let item = self.outbox_item(&id)?;
         if let Some(item) = &item {
             self.store.kv_delete(OUTBOX_TABLE, &hex(&id))?;
@@ -260,6 +260,21 @@ impl Files {
             let _ = self.events.send(e.info.clone());
         }
         Ok(())
+    }
+
+    /// A transfer id, or an unambiguous prefix of one.
+    fn resolve(&self, id: &str) -> Result<[u8; 16]> {
+        if id.len() == 32 {
+            return parse_id(id);
+        }
+        let id = id.to_lowercase();
+        let entries = self.entries.lock().unwrap();
+        let found: Vec<_> = entries.keys().filter(|k| hex(&k[..]).starts_with(&id)).collect();
+        match found.as_slice() {
+            [k] if !id.is_empty() => Ok(**k),
+            [] => bail!("no transfer {id}"),
+            _ => bail!("{id} matches several transfers; give more of the id"),
+        }
     }
 
     /// Remove finished transfers from the list.
