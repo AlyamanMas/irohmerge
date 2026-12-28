@@ -123,6 +123,10 @@ pub struct NotesFolder {
     store: Arc<Store>,
     root: PathBuf,
     precheck: Option<Precheck>,
+    /// How long a file must be left alone before it's read (see `with_settle`).
+    settle: Duration,
+    /// A round skipped files that were being written: another one should follow soon.
+    busy: std::sync::atomic::AtomicBool,
 }
 
 /// Whether a (valid) note path can be a file on this system. Windows reserves some
@@ -237,9 +241,26 @@ impl NotesFolder {
     pub fn new(store: Arc<Store>, root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         std::fs::create_dir_all(&root).with_context(|| format!("creating notes folder {}", root.display()))?;
-        let folder = NotesFolder { notes: Notes::new(store.clone()), store, root, precheck: None };
+        let folder = NotesFolder {
+            notes: Notes::new(store.clone()),
+            store,
+            root,
+            precheck: None,
+            settle: Duration::from_millis(1500),
+            busy: std::sync::atomic::AtomicBool::new(false),
+        };
         folder.empty_old_trash();
         Ok(folder)
+    }
+
+    /// Only read files left alone for `settle` (default 1.5 s). An editor that writes a file
+    /// in place (truncate, then write) can be caught halfway: taking that for the new
+    /// content would sync a cut-off note, and lose what other devices changed in the part
+    /// missing. A file changed more recently is left for a later round, like one that can't
+    /// be read.
+    pub fn with_settle(mut self, settle: Duration) -> Self {
+        self.settle = settle;
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -422,6 +443,16 @@ impl NotesFolder {
                 if ft.is_dir() {
                     stack.push((entry.path(), rel));
                 } else if ft.is_file() && validate_path(&rel).is_ok() {
+                    let changed_ago = entry.metadata().and_then(|m| m.modified()).ok().map(|t| match t.elapsed() {
+                        Ok(ago) => ago,
+                        Err(e) => e.duration(), // (in the future: a clock difference)
+                    });
+                    if changed_ago.is_some_and(|ago| ago < self.settle) {
+                        debug!(%rel, "being written; reading it later");
+                        out.unreadable.push(rel);
+                        self.busy.store(true, std::sync::atomic::Ordering::Relaxed);
+                        continue;
+                    }
                     match std::fs::read(entry.path()) {
                         Ok(bytes) => match String::from_utf8(bytes) {
                             Ok(s) => {
@@ -809,6 +840,15 @@ impl NotesFolder {
                 Ok(_) => {}
                 Err(e) => warn!("reconciling notes folder: {e:#}"),
             }
+            if self.busy.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                // Files were being written: look again once they're settled.
+                let tx = tx.clone();
+                let wait = self.settle + Duration::from_millis(200);
+                tokio::spawn(async move {
+                    tokio::time::sleep(wait).await;
+                    let _ = tx.send(());
+                });
+            }
         }
     }
 }
@@ -828,7 +868,8 @@ mod tests {
     fn env() -> Env {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("db"), ActorId::random()).unwrap();
-        let folder = NotesFolder::new(store.clone(), dir.path().join("notes")).unwrap();
+        // (Files are read right away; see `files_being_written_are_read_later`.)
+        let folder = NotesFolder::new(store.clone(), dir.path().join("notes")).unwrap().with_settle(Duration::ZERO);
         Env { notes: Notes::new(store.clone()), store, folder, _dir: dir }
     }
 
@@ -1011,6 +1052,28 @@ mod tests {
     }
 
     #[test]
+    fn files_being_written_are_read_later() {
+        let e = env();
+        let folder = NotesFolder::new(e.store.clone(), e.folder.root()).unwrap().with_settle(Duration::from_millis(400));
+        let id = e.notes.create("x.md", "one\ntwo\nthree\n", REMOTE).unwrap();
+        folder.reconcile().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        // Caught halfway through an in-place save: not taken for the new content...
+        std::fs::write(folder.abs("x.md"), "one\n").unwrap();
+        assert_eq!(folder.reconcile().unwrap(), Report::default());
+        assert_eq!(e.notes.read(&id).unwrap().unwrap().content, "one\ntwo\nthree\n");
+        // ...nor overwritten by a change from elsewhere meanwhile.
+        e.notes.set_content(&id, "one\ntwo\nthree\nfour\n", REMOTE).unwrap();
+        folder.reconcile().unwrap();
+        // Once finished and left alone, it's read.
+        std::fs::write(folder.abs("x.md"), "one\ntwo, edited\nthree\n").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        folder.reconcile().unwrap();
+        assert_eq!(e.notes.read(&id).unwrap().unwrap().content, "one\ntwo, edited\nthree\nfour\n");
+        assert_eq!(file(&e, "x.md").as_deref(), Some("one\ntwo, edited\nthree\nfour\n"));
+    }
+
+    #[test]
     fn notes_that_swapped_names_swap_files() {
         let e = env();
         let a = e.notes.create("a.md", "text of a", REMOTE).unwrap();
@@ -1079,7 +1142,7 @@ mod tests {
         e.folder.reconcile().unwrap();
         // The user picks another folder, which already has a copy of one note.
         let other = e._dir.path().join("elsewhere");
-        let moved = NotesFolder::new(e.store.clone(), &other).unwrap();
+        let moved = NotesFolder::new(e.store.clone(), &other).unwrap().with_settle(Duration::ZERO);
         std::fs::write(other.join("a.md"), "one").unwrap();
         let r = moved.reconcile().unwrap();
         assert_eq!((r.deleted_locally, r.created, r.written), (0, 0, 1));
@@ -1199,6 +1262,7 @@ mod tests {
         let b = blocked.clone();
         let folder = NotesFolder::new(e.store.clone(), e.folder.root())
             .unwrap()
+            .with_settle(Duration::ZERO)
             .with_precheck(Arc::new(move || {
                 if b.load(std::sync::atomic::Ordering::SeqCst) { anyhow::bail!("no access") } else { Ok(()) }
             }));

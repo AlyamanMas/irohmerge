@@ -60,7 +60,7 @@ impl Device {
         let actor = automerge::ActorId::from(irohmerge_core::ids::random_bytes());
         let store = Store::open(&base.join(format!("db{i}")), actor).unwrap();
         let dir = base.join(format!("notes{i}"));
-        let folder = NotesFolder::new(store.clone(), &dir).unwrap();
+        let folder = NotesFolder::new(store.clone(), &dir).unwrap().with_settle(std::time::Duration::ZERO);
         Device { name: format!("dev{i}"), store, folder, dir }
     }
 
