@@ -1170,8 +1170,9 @@ fn dial_all(inner: &Arc<Inner>) -> Result<()> {
     Ok(())
 }
 
-/// React to document changes: preserve conflicting password values, erase keys that are no
-/// longer referenced, and connect to newly added members.
+/// React to document changes: preserve conflicting password values, bring back items edited
+/// while deleted elsewhere, erase keys that are no longer referenced, and connect to newly
+/// added members.
 async fn maintenance_loop(inner: Arc<Inner>) {
     let mut events = inner.store.subscribe();
     let mut collections = inner.collections_tx.subscribe();
@@ -1180,6 +1181,7 @@ async fn maintenance_loop(inner: Arc<Inner>) {
             if inner.passwords.has_conflicts(doc)? {
                 inner.passwords.preserve_conflicts(doc, Origin::Local("maintenance"))?;
             }
+            inner.passwords.revive_if_edited(doc, Origin::Local("maintenance"))?;
             inner.passwords.collect_garbage(doc)
         })();
         if let Err(e) = r {

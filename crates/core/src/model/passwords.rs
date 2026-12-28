@@ -560,6 +560,30 @@ impl Passwords {
         self.vault.shred_all(id)
     }
 
+    /// An item deleted for good on one device while it was edited on another comes out of
+    /// the merge deleted, but with the edit's values (the deletion only removed what it
+    /// knew). Bring it back, into the recycle bin, so the edit isn't lost: a new password
+    /// set at the same time as the old entry was thrown away is the one that matters.
+    /// Returns whether it did.
+    pub fn revive_if_edited(&self, id: &DocId, origin: Origin) -> Result<bool> {
+        if !self.vault.is_unlocked() {
+            // Done for all items once unlocked.
+            return Ok(false);
+        }
+        let Some(item) = self.read(id)? else { return Ok(false) };
+        if !item.deleted || (item.fields.is_empty() && item.unreadable.is_empty() && item.history.is_empty()) {
+            return Ok(false);
+        }
+        self.store.update(C, id, origin, |d| {
+            d.put(ROOT, "deleted", false)?;
+            Ok(())
+        })?;
+        if *id != recycle_bin() && *id != root_group() {
+            self.set_meta(id, &MetaUpdate { parent: Some(Some(recycle_bin())), ..Default::default() }, origin)?;
+        }
+        Ok(true)
+    }
+
     /// Re-run key garbage collection after a document changed (e.g. through sync).
     pub fn collect_garbage(&self, id: &DocId) -> Result<()> {
         let referenced = self
@@ -835,6 +859,34 @@ mod tests {
         let item = a.pw.read(&id).unwrap().unwrap();
         assert!(item.deleted && item.fields.is_empty());
         assert!(a.pw.vault.export_keys(&id).unwrap().iter().all(|k| k.key.is_none()));
+    }
+
+    #[test]
+    fn an_edit_made_while_deleted_elsewhere_is_revived() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dev(&dir, "a"), dev(&dir, "b"));
+        let id = DocId::random();
+        a.pw.ensure(&id, ItemKind::Entry, Origin::Local("t")).unwrap();
+        set(&a, &id, FIELD_PASSWORD, "old");
+        sync(&a, &b, &id);
+        // Thrown away for good on a, changed on b at the same time.
+        a.pw.delete_permanently(&id, Origin::Local("t")).unwrap();
+        set(&b, &id, FIELD_PASSWORD, "new");
+        sync(&a, &b, &id);
+        for d in [&a, &b] {
+            assert!(d.pw.read(&id).unwrap().unwrap().deleted);
+            assert!(d.pw.revive_if_edited(&id, Origin::Local("t")).unwrap());
+            let item = d.pw.read(&id).unwrap().unwrap();
+            assert!(!item.deleted);
+            assert_eq!(item.parent, Some(recycle_bin()));
+            assert_eq!(item.fields[FIELD_PASSWORD].as_str(), Some("new"));
+        }
+        // An item simply deleted stays deleted.
+        let other = DocId::random();
+        a.pw.ensure(&other, ItemKind::Entry, Origin::Local("t")).unwrap();
+        set(&a, &other, FIELD_PASSWORD, "x");
+        a.pw.delete_permanently(&other, Origin::Local("t")).unwrap();
+        assert!(!a.pw.revive_if_edited(&other, Origin::Local("t")).unwrap());
     }
 
     #[test]
