@@ -159,13 +159,62 @@ fn edit_within_line(old: &str, new: &str) -> Option<(usize, usize, String)> {
     Some((pre, o.len() - pre - suf, n[pre..n.len() - suf].iter().collect()))
 }
 
+fn deleted_flag(d: &AutoCommit) -> Result<bool> {
+    Ok(matches!(d.get(ROOT, "deleted")?, Some((Value::Scalar(s), _)) if *s == ScalarValue::Boolean(true)))
+}
+
+fn alive_marks(d: &AutoCommit) -> Result<Option<ObjId>> {
+    Ok(match d.get(ROOT, "alive")? {
+        Some((Value::Object(ObjType::Map), id)) => Some(id),
+        _ => None,
+    })
+}
+
+/// Whether a note is deleted. A note stays live while its "alive" set holds a mark: every
+/// change replaces the marks it sees with a new one, a deletion removes the marks it sees.
+/// So a note edited on one device while it was deleted on another stays (the deletion
+/// didn't see the edit's mark), instead of the edit going to the trash. Notes not changed
+/// since keep the plain flag.
+fn is_deleted(d: &AutoCommit) -> Result<bool> {
+    match alive_marks(d)? {
+        Some(m) => Ok(d.keys(&m).next().is_none()),
+        None => deleted_flag(d),
+    }
+}
+
+fn mark_alive(d: &mut AutoCommit) -> Result<()> {
+    let m = match alive_marks(d)? {
+        Some(m) => m,
+        None => d.put_object(ROOT, "alive", ObjType::Map)?,
+    };
+    for k in d.keys(&m).collect::<Vec<_>>() {
+        d.delete(&m, k.as_str())?;
+    }
+    d.put(&m, data_encoding::HEXLOWER.encode(&crate::ids::random_bytes()[..8]).as_str(), true)?;
+    if deleted_flag(d)? {
+        // (For devices that only know the flag.)
+        d.put(ROOT, "deleted", false)?;
+    }
+    Ok(())
+}
+
+fn mark_deleted(d: &mut AutoCommit) -> Result<()> {
+    if let Some(m) = alive_marks(d)? {
+        for k in d.keys(&m).collect::<Vec<_>>() {
+            d.delete(&m, k.as_str())?;
+        }
+    }
+    d.put(ROOT, "deleted", true)?;
+    Ok(())
+}
+
 fn read_note(id: &DocId, d: &mut AutoCommit) -> Result<Note> {
     let heads = d.get_heads();
     let content = match content_obj(d)? {
         Some(t) => d.text(&t)?,
         None => String::new(),
     };
-    let deleted = matches!(d.get(ROOT, "deleted")?, Some((Value::Scalar(s), _)) if *s == ScalarValue::Boolean(true));
+    let deleted = is_deleted(d)?;
     let modified = match d.get(ROOT, "modified")? {
         Some((Value::Scalar(s), _)) => s.as_i64().unwrap_or(0),
         _ => 0,
@@ -224,6 +273,7 @@ impl Notes {
             let t = content_obj(d)?.context("missing content")?;
             update_text_by_lines(d, &t, content)?;
             d.put(ROOT, "modified", now_ms())?;
+            mark_alive(d)?;
             d.commit();
             Ok(((), kv(&id, &d.get_heads())))
         })?;
@@ -240,6 +290,7 @@ impl Notes {
             if d.text(&t)? != content {
                 update_text_by_lines(d, &t, content)?;
                 d.put(ROOT, "modified", now_ms())?;
+                mark_alive(d)?;
             }
             Ok(())
         })
@@ -285,15 +336,16 @@ impl Notes {
                 Some(t) => t,
                 None => fork.put_object(ROOT, "content", ObjType::Text)?,
             };
-            if fork.text(&t)? != content {
+            let edited = fork.text(&t)? != content;
+            if edited {
                 update_text_by_lines(&mut fork, &t, content)?;
                 fork.put(ROOT, "modified", now_ms())?;
             }
             fork.commit();
             let version = fork.get_heads();
             d.merge(&mut fork)?;
-            if undelete && matches!(d.get(ROOT, "deleted")?, Some((Value::Scalar(s), _)) if *s == ScalarValue::Boolean(true)) {
-                d.put(ROOT, "deleted", false)?;
+            if edited || (undelete && is_deleted(d)?) {
+                mark_alive(d)?;
                 d.put(ROOT, "modified", now_ms())?;
             }
             Ok(((), kv(&version)))
@@ -320,6 +372,7 @@ impl Notes {
             if get_str(d, "path")?.as_deref() != Some(path) {
                 d.put(ROOT, "path", path)?;
                 d.put(ROOT, "modified", now_ms())?;
+                mark_alive(d)?;
             }
             Ok(())
         })
@@ -327,9 +380,12 @@ impl Notes {
 
     pub fn set_deleted(&self, id: &DocId, deleted: bool, origin: Origin) -> Result<()> {
         self.store.update(C, id, origin, |d| {
-            let cur = matches!(d.get(ROOT, "deleted")?, Some((Value::Scalar(s), _)) if *s == ScalarValue::Boolean(true));
-            if cur != deleted {
-                d.put(ROOT, "deleted", deleted)?;
+            if is_deleted(d)? != deleted {
+                if deleted {
+                    mark_deleted(d)?;
+                } else {
+                    mark_alive(d)?;
+                }
                 d.put(ROOT, "modified", now_ms())?;
             }
             Ok(())
@@ -384,6 +440,33 @@ mod tests {
         assert_eq!(merged("Meeting at 5\n", "Meeting at 6\n", "Meeting at 5 sharp\n"), "Meeting at 6 sharp\n");
         // Text without a final line break, and non-ASCII text.
         assert_eq!(merged("ä\nö", "ä\nö ü", "é\nä\nö"), "é\nä\nö ü");
+    }
+
+    #[test]
+    fn a_note_edited_while_deleted_elsewhere_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Store::open(&dir.path().join("a"), automerge::ActorId::random()).unwrap();
+        let b = Store::open(&dir.path().join("b"), automerge::ActorId::random()).unwrap();
+        let (na, nb) = (Notes::new(a.clone()), Notes::new(b.clone()));
+        let sync = |from: &Store, to: &Store, id: &DocId| {
+            let mut d = from.read(C, id, |d| d.fork()).unwrap().unwrap();
+            to.update(C, id, Origin::Local("t"), |x| Ok(x.merge(&mut d)?)).unwrap();
+        };
+        let id = na.create("n.md", "text\n", Origin::Local("t")).unwrap();
+        sync(&a, &b, &id);
+        na.set_deleted(&id, true, Origin::Local("t")).unwrap();
+        nb.set_content(&id, "text\nmore\n", Origin::Local("t")).unwrap();
+        sync(&a, &b, &id);
+        sync(&b, &a, &id);
+        for n in [&na, &nb] {
+            let note = n.read(&id).unwrap().unwrap();
+            assert!(!note.deleted);
+            assert_eq!(note.content, "text\nmore\n");
+        }
+        // Deleting after seeing the edit deletes.
+        na.set_deleted(&id, true, Origin::Local("t")).unwrap();
+        sync(&a, &b, &id);
+        assert!(nb.read(&id).unwrap().unwrap().deleted);
     }
 
     #[test]

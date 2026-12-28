@@ -326,7 +326,8 @@ by their absence from the file.
 - Note renames are detected when a file disappears and one with identical content appears.
   Renaming and editing at once shows up as delete + create.
 - A note deleted on another device isn't deleted from this device's notes folder but moved
-  to its hidden `.irohmerge-trash` folder, where it stays for 30 days.
+  to its hidden `.irohmerge-trash` folder, where it stays for 30 days. A note (or contact,
+  event) edited on one device while deleted on another stays, with the edit.
 - Notes merge line by line: lines changed on different devices merge, a line changed a
   little on two devices merges within the line, and new lines always arrive whole. A line
   rewritten on two devices at once is kept in both versions.
