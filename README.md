@@ -271,7 +271,11 @@ irohmerge history Mail --delete-all
 ```
 
 If two devices change the same field at the same time, one value wins and the other is
-kept as a history entry, so a changed password is never silently lost.
+kept as a history entry, so a changed password is never silently lost. Likewise, a value
+replaced through the KeePass file without KeePass keeping it in the entry's history (an
+older copy of the file put back, an app that keeps no history) is kept there by irohmerge.
+These protective entries (and conflict entries) are only deleted from the app or CLI, not
+by their absence from the file.
 
 ## Security model
 
@@ -306,12 +310,28 @@ kept as a history entry, so a changed password is never silently lost.
 - kdbx attachments are synced for the current version of an entry, not within history.
 - Deleting in the bridged `.kdbx` works like KeePass's recycle bin: an entry that
   disappears from the file (even when deleted for good there, with the recycle bin turned
-  off, or because an older copy of the file was put back) moves to the Recycle Bin. Only
-  removing it from the Recycle Bin deletes it everywhere, for good.
+  off) moves to the Recycle Bin. Only emptying it from the Recycle Bin, in an app that
+  records the deletion in the file as KeePassXC does, deletes it everywhere, for good; and
+  not if it changed meanwhile (say, a new password set on another device): then it stays
+  in the bin. An entry deleted for good on one device while edited on another comes back,
+  in the Recycle Bin.
+- An older copy of the `.kdbx` file put back (a backup, KeePassXC's `.old` file, a sync
+  tool's previous version) is recognized when the bridge has seen that version before:
+  nothing is taken from it, and it's brought up to date. Otherwise its entries count as
+  edits made a while ago: newer values are kept in the history, and nothing it lacks is
+  deleted.
+- Deleting history entries in KeePassXC deletes them everywhere, but only when the entry
+  is newer than the version last synced and otherwise unchanged (or the synced version is
+  in its history), so an older copy of the file can't delete history.
 - Note renames are detected when a file disappears and one with identical content appears.
   Renaming and editing at once shows up as delete + create.
 - A note deleted on another device isn't deleted from this device's notes folder but moved
   to its hidden `.irohmerge-trash` folder, where it stays for 30 days.
+- Notes merge line by line: lines changed on different devices merge, a line changed a
+  little on two devices merges within the line, and new lines always arrive whole. A line
+  rewritten on two devices at once is kept in both versions.
+- A note file changed in the last 1.5 seconds isn't read yet, so a save in progress isn't
+  synced half-written.
 - Putting back an older copy of a note file (one with an older modification time, as
   backup tools keep it) doesn't replace the newer text: the older text is added next to it
   as `name (older copy).md`.
