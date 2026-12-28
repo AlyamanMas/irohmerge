@@ -310,6 +310,8 @@ kept as a history entry, so a changed password is never silently lost.
   removing it from the Recycle Bin deletes it everywhere, for good.
 - Note renames are detected when a file disappears and one with identical content appears.
   Renaming and editing at once shows up as delete + create.
+- A note deleted on another device isn't deleted from this device's notes folder but moved
+  to its hidden `.irohmerge-trash` folder, where it stays for 30 days.
 - The CalDAV `calendar-query` report only filters by component type (events, tasks);
   clients filter time ranges themselves.
 - Tasks (VTODO) sync, but Android's calendar can't show them (no tasks app integration yet).

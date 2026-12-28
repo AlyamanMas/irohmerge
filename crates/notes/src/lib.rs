@@ -41,6 +41,9 @@ const TMP_SUFFIX: &str = ".irohmerge-tmp";
 /// Marker file holding the folder's id, and the kv table remembering the id we synced with.
 const MARKER: &str = ".irohmerge-notes";
 const FOLDER: &str = "notes-folder";
+/// Where files of notes deleted on other devices go, instead of being deleted.
+const TRASH: &str = ".irohmerge-trash";
+const TRASH_DAYS: u64 = 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Shadow {
@@ -139,7 +142,9 @@ impl NotesFolder {
     pub fn new(store: Arc<Store>, root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         std::fs::create_dir_all(&root).with_context(|| format!("creating notes folder {}", root.display()))?;
-        Ok(NotesFolder { notes: Notes::new(store.clone()), store, root })
+        let folder = NotesFolder { notes: Notes::new(store.clone()), store, root };
+        folder.empty_old_trash();
+        Ok(folder)
     }
 
     pub fn root(&self) -> &Path {
@@ -267,6 +272,52 @@ impl NotesFolder {
         Ok(())
     }
 
+    /// Move a file to the trash folder (hidden, so it isn't synced), where it stays for
+    /// [`TRASH_DAYS`]: a deletion made by mistake elsewhere doesn't destroy the file here.
+    fn trash(&self, rel: &str) -> Result<()> {
+        let from = self.abs(rel);
+        if !from.exists() {
+            return Ok(());
+        }
+        let mut to = self.root.join(TRASH);
+        for part in rel.split('/') {
+            to.push(part);
+        }
+        if to.exists() {
+            let stem = to.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+            to.set_file_name(format!("{stem} ({stamp}).md"));
+        }
+        std::fs::create_dir_all(to.parent().context("no parent")?)?;
+        std::fs::rename(&from, &to)?;
+        // The age in the trash counts from now.
+        let _ = std::fs::File::options().write(true).open(&to).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        Ok(())
+    }
+
+    /// Delete files that have been in the trash for longer than [`TRASH_DAYS`].
+    fn empty_old_trash(&self) {
+        fn walk(dir: &Path) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p);
+                    let _ = std::fs::remove_dir(&p); // only if empty
+                } else if e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > Duration::from_secs(TRASH_DAYS * 24 * 3600))
+                {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+        walk(&self.root.join(TRASH));
+    }
+
     /// Whether the file on disk still has the content we last saw (or doesn't exist).
     fn unchanged_on_disk(&self, rel: &str, expected: Option<&[u8; 32]>) -> bool {
         match std::fs::read_to_string(self.abs(rel)) {
@@ -381,8 +432,10 @@ impl NotesFolder {
             if note.deleted {
                 if let Some(s) = shadows.remove(&note.id) {
                     if self.unchanged_on_disk(&s.path, Some(&s.hash)) {
-                        debug!(path = %s.path, "removing note deleted elsewhere");
-                        let _ = std::fs::remove_file(self.abs(&s.path));
+                        debug!(path = %s.path, "moving note deleted elsewhere to the trash");
+                        if let Err(e) = self.trash(&s.path) {
+                            warn!("moving {} to the trash: {e}", s.path);
+                        }
                         report.removed += 1;
                     }
                     self.set_shadow(&note.id, None)?;
@@ -591,6 +644,8 @@ mod tests {
         e.notes.set_deleted(&id, true, REMOTE).unwrap();
         assert_eq!(e.folder.reconcile().unwrap().removed, 1);
         assert_eq!(file(&e, "sub/y.md"), None);
+        // Kept in the (hidden, unsynced) trash folder.
+        assert_eq!(file(&e, ".irohmerge-trash/sub/y.md").as_deref(), Some("edited remotely"));
         assert_eq!(e.folder.reconcile().unwrap(), Report::default());
     }
 
