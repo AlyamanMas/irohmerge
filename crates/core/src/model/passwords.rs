@@ -314,6 +314,19 @@ impl Passwords {
         Ok(Some(postcard::from_bytes(&plain)?))
     }
 
+    /// Like `decrypt`, but a value that can't be decrypted counts as unreadable, so one
+    /// damaged value doesn't hide the item (or every item, when listing).
+    fn decrypt_or_unreadable(&self, doc: &DocId, field: &str, v: &EncValue) -> Result<Option<PlainValue>> {
+        match self.decrypt(doc, field, v) {
+            Ok(p) => Ok(p),
+            Err(e) if e.downcast_ref::<VaultError>().is_some() => Err(e),
+            Err(e) => {
+                tracing::warn!("{e:#}");
+                Ok(None)
+            }
+        }
+    }
+
     /// Read and decrypt an item.
     pub fn read(&self, id: &DocId) -> Result<Option<Item>> {
         self.ensure_unlocked()?;
@@ -324,7 +337,7 @@ impl Passwords {
         let mut fields = BTreeMap::new();
         let mut unreadable = Vec::new();
         for (name, v) in &raw.fields {
-            match self.decrypt(id, name, v)? {
+            match self.decrypt_or_unreadable(id, name, v)? {
                 Some(p) => {
                     fields.insert(name.clone(), p);
                 }
@@ -340,7 +353,7 @@ impl Passwords {
                 unreadable: Vec::new(),
             };
             for (name, v) in hfields {
-                match self.decrypt(id, name, v)? {
+                match self.decrypt_or_unreadable(id, name, v)? {
                     Some(p) => {
                         h.fields.insert(name.clone(), p);
                     }
@@ -720,6 +733,24 @@ mod tests {
         seen.sort();
         assert_eq!(seen, ["from-a", "from-b"]);
         // The old value "old" was overwritten on both sides and is unreadable everywhere.
+    }
+
+    #[test]
+    fn a_value_that_cant_be_decrypted_is_unreadable_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dev(&dir, "a"), dev(&dir, "b"));
+        let id = DocId::random();
+        a.pw.ensure(&id, ItemKind::Entry, Origin::Local("t")).unwrap();
+        set(&a, &id, FIELD_TITLE, "Bank");
+        set(&a, &id, FIELD_PASSWORD, "secret");
+        // B gets the document, and a wrong key for the password.
+        let mut doc = a.store.read(C, &id, |d| d.fork()).unwrap().unwrap();
+        b.store.update(C, &id, Origin::Local("t"), |d| Ok(d.merge(&mut doc)?)).unwrap();
+        let keys = a.pw.vault.export_keys(&id).unwrap();
+        let wrong: Vec<_> = keys.iter().map(|k| crate::vault::WireKey { id: k.id, key: Some([9; 32]) }).collect();
+        b.pw.vault.merge_keys(&id, &wrong, &HashSet::new()).unwrap();
+        let item = b.pw.read(&id).unwrap().unwrap();
+        assert!(item.unreadable.contains(&FIELD_PASSWORD.to_owned()), "{:?}", item.unreadable);
     }
 
     #[test]
