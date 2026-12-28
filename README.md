@@ -312,6 +312,9 @@ kept as a history entry, so a changed password is never silently lost.
   Renaming and editing at once shows up as delete + create.
 - A note deleted on another device isn't deleted from this device's notes folder but moved
   to its hidden `.irohmerge-trash` folder, where it stays for 30 days.
+- Putting back an older copy of a note file (one with an older modification time, as
+  backup tools keep it) doesn't replace the newer text: the older text is added next to it
+  as `name (older copy).md`.
 - The CalDAV `calendar-query` report only filters by component type (events, tasks);
   clients filter time ranges themselves.
 - Tasks (VTODO) sync, but Android's calendar can't show them (no tasks app integration yet).

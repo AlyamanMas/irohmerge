@@ -41,6 +41,8 @@ const TMP_SUFFIX: &str = ".irohmerge-tmp";
 /// Marker file holding the folder's id, and the kv table remembering the id we synced with.
 const MARKER: &str = ".irohmerge-notes";
 const FOLDER: &str = "notes-folder";
+/// Modification time (ms) of each note's file as last synced, to notice older copies.
+const MTIME: &str = "notes-mtime";
 /// Where files of notes deleted on other devices go, instead of being deleted.
 const TRASH: &str = ".irohmerge-trash";
 const TRASH_DAYS: u64 = 30;
@@ -161,9 +163,39 @@ impl NotesFolder {
 
     fn set_shadow(&self, id: &DocId, s: Option<&Shadow>) -> Result<()> {
         match s {
-            Some(s) => self.store.kv_put(SHADOW, &id.to_hex(), &postcard::to_stdvec(&Stored::V2(s.clone()))?),
-            None => self.store.kv_delete(SHADOW, &id.to_hex()),
+            Some(s) => {
+                self.store.kv_put(SHADOW, &id.to_hex(), &postcard::to_stdvec(&Stored::V2(s.clone()))?)?;
+                match self.file_mtime(&s.path) {
+                    Some(t) => self.store.kv_put(MTIME, &id.to_hex(), &t.to_be_bytes()),
+                    None => self.store.kv_delete(MTIME, &id.to_hex()),
+                }
+            }
+            None => {
+                self.store.kv_delete(MTIME, &id.to_hex())?;
+                self.store.kv_delete(SHADOW, &id.to_hex())
+            }
         }
+    }
+
+    fn file_mtime(&self, rel: &str) -> Option<u64> {
+        let t = std::fs::metadata(self.abs(rel)).ok()?.modified().ok()?;
+        Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64)
+    }
+
+    /// Whether the file is older than the one last synced: an older copy put back (from a
+    /// backup, say), not an edit.
+    fn is_older_copy(&self, id: &DocId, rel: &str) -> Result<bool> {
+        let seen = self.store.kv_get(MTIME, &id.to_hex())?.and_then(|b| Some(u64::from_be_bytes(b.try_into().ok()?)));
+        Ok(matches!((seen, self.file_mtime(rel)), (Some(seen), Some(now)) if now < seen))
+    }
+
+    /// A free path for a copy of `rel`, e.g. `x (older copy).md`.
+    fn copy_path(&self, rel: &str, what: &str) -> String {
+        let stem = rel.strip_suffix(".md").unwrap_or(rel);
+        (1..)
+            .map(|i| if i == 1 { format!("{stem} ({what}).md") } else { format!("{stem} ({what} {i}).md") })
+            .find(|p| !self.abs(p).exists() && validate_path(p).is_ok())
+            .expect("a free name")
     }
 
     fn abs(&self, rel: &str) -> PathBuf {
@@ -191,6 +223,7 @@ impl NotesFolder {
             info!(folder = %self.root.display(), "notes folder is new or was replaced; matching files to notes by path");
             for (k, _) in shadows {
                 self.store.kv_delete(SHADOW, &k)?;
+                self.store.kv_delete(MTIME, &k)?;
             }
         }
         let id = match on_disk {
@@ -365,6 +398,24 @@ impl NotesFolder {
                     // stopped before recording that): not an edit. Applying it as one would
                     // insert the same text a second time.
                     let s = Shadow { path: path.clone(), hash: h, heads: heads_of(&n.heads) };
+                    self.set_shadow(id, Some(&s))?;
+                    shadows.insert(*id, s);
+                    continue;
+                }
+                if shadow.hash != h
+                    && self.is_older_copy(id, path)?
+                    && let Some(n) = self.notes.read(id)?.filter(|n| !n.deleted)
+                {
+                    // An older copy of the file was put back. Applying it would remove what
+                    // was written since, on every device. Keep both: the older text as a new
+                    // note next to it, and the note as it is.
+                    let copy = self.copy_path(path, "older copy");
+                    info!(%path, %copy, "an older copy of a note was put back; keeping both");
+                    self.notes.create(&copy, content, ORIGIN)?;
+                    report.created += 1;
+                    self.write_file(path, &n.content)?;
+                    report.written += 1;
+                    let s = Shadow { path: path.clone(), hash: hash(&n.content), heads: heads_of(&n.heads) };
                     self.set_shadow(id, Some(&s))?;
                     shadows.insert(*id, s);
                     continue;
@@ -798,6 +849,34 @@ mod tests {
         assert_eq!(e.notes.read(&id).unwrap().unwrap().content, "first line\nsecond line\n");
         assert_eq!(file(&e, "x.md").as_deref(), Some("first line\nsecond line\n"));
         assert_eq!(e.folder.reconcile().unwrap(), Report::default());
+    }
+
+    #[test]
+    fn an_older_copy_put_back_loses_nothing() {
+        let e = env();
+        e.folder.write_file("x.md", "draft\n").unwrap();
+        e.folder.reconcile().unwrap();
+        let id = e.notes.all().unwrap()[0].id;
+        // A backup, with its modification time, as backup tools keep it.
+        let p = e.folder.abs("x.md");
+        let old_time = std::fs::metadata(&p).unwrap().modified().unwrap();
+        // Edited later.
+        std::thread::sleep(Duration::from_millis(20));
+        e.folder.write_file("x.md", "draft\nfinished text\n").unwrap();
+        e.folder.reconcile().unwrap();
+        // The backup is put back.
+        std::fs::write(&p, "draft\n").unwrap();
+        std::fs::File::options().write(true).open(&p).unwrap().set_modified(old_time).unwrap();
+        e.folder.reconcile().unwrap();
+        assert_eq!(e.notes.read(&id).unwrap().unwrap().content, "draft\nfinished text\n");
+        assert_eq!(file(&e, "x.md").as_deref(), Some("draft\nfinished text\n"));
+        assert_eq!(file(&e, "x (older copy).md").as_deref(), Some("draft\n"));
+        assert_eq!(e.folder.reconcile().unwrap(), Report::default());
+        // Ordinary edits still apply.
+        std::thread::sleep(Duration::from_millis(20));
+        e.folder.write_file("x.md", "rewritten\n").unwrap();
+        e.folder.reconcile().unwrap();
+        assert_eq!(e.notes.read(&id).unwrap().unwrap().content, "rewritten\n");
     }
 
     #[test]
