@@ -94,6 +94,17 @@ async fn send_files_and_folders() {
         .collect();
     assert!(leftovers.is_empty());
 
+    // A file that can't be saved (a file is in the way of its folder) fails for good
+    // instead of being sent again and again.
+    std::fs::write(down.join("blocked"), "in the way").unwrap();
+    std::fs::create_dir_all(src.join("blocked")).unwrap();
+    std::fs::write(src.join("blocked/a.txt"), "a").unwrap();
+    a.send_files(&beta, &[src.join("blocked")], false).unwrap();
+    eventually("sender gives up", || {
+        a.transfers().iter().any(|t| t.state == TransferState::Failed && t.error.as_deref().is_some_and(|e| e.contains("can't save")))
+    })
+    .await;
+
     a.shutdown().await;
     b.shutdown().await;
 }

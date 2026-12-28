@@ -660,10 +660,25 @@ impl Files {
                 bail!("checksum mismatch");
             }
             let dest = unique_path(&dir.join(&rel));
-            if let Some(parent) = dest.parent() {
-                tokio::fs::create_dir_all(parent).await?;
+            let saved = async {
+                if let Some(parent) = dest.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                tokio::fs::rename(&part, &dest).await
             }
-            tokio::fs::rename(&part, &dest).await?;
+            .await;
+            if let Err(e) = saved {
+                // E.g. a file where a folder of the name should be, or a name Windows
+                // reserves. Retrying wouldn't help, so the sender is told to give up.
+                let _ = tokio::fs::remove_file(&part).await;
+                let reason = format!("the other device can't save {}: {e}", rel.display());
+                tx.send(&Msg::Failed { reason: reason.clone() }).await?;
+                self.update(&id, |t| {
+                    t.state = TransferState::Failed;
+                    t.error = Some(reason);
+                });
+                return Ok(());
+            }
             info!(file = %dest.display(), "file received");
             self.update(&id, |t| {
                 t.path = Some(dest.to_string_lossy().into_owned());
