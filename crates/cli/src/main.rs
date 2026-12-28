@@ -291,6 +291,12 @@ fn print_transfer(t: &irohmerge_core::net::files::TransferInfo, names: &std::col
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    // Exit quietly when the output is closed early (`irohmerge status | head`), like other
+    // command line tools, instead of panicking on the failed write.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     if let Err(e) = run(Cli::parse()).await {
         eprintln!("error: {e:#}");
         std::process::exit(1);

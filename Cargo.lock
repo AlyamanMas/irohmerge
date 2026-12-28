@@ -2041,6 +2041,7 @@ dependencies = [
  "clap",
  "irohmerge-core",
  "irohmerge-ipc",
+ "libc",
  "qrcode",
  "rpassword",
  "tokio",
