@@ -110,10 +110,14 @@ impl Scan {
     }
 }
 
+/// A check run before every round; an error skips the round (see `with_precheck`).
+pub type Precheck = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+
 pub struct NotesFolder {
     notes: Notes,
     store: Arc<Store>,
     root: PathBuf,
+    precheck: Option<Precheck>,
 }
 
 /// Whether a (valid) note path can be a file on this system. Windows reserves some
@@ -144,13 +148,21 @@ impl NotesFolder {
     pub fn new(store: Arc<Store>, root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         std::fs::create_dir_all(&root).with_context(|| format!("creating notes folder {}", root.display()))?;
-        let folder = NotesFolder { notes: Notes::new(store.clone()), store, root };
+        let folder = NotesFolder { notes: Notes::new(store.clone()), store, root, precheck: None };
         folder.empty_old_trash();
         Ok(folder)
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Only sync while `check` passes, e.g. while the app may see every file in the folder
+    /// (on Android, files of other apps are hidden without "All files access", and would
+    /// look deleted).
+    pub fn with_precheck(mut self, check: Precheck) -> Self {
+        self.precheck = Some(check);
+        self
     }
 
     fn shadows(&self) -> Result<HashMap<DocId, Shadow>> {
@@ -365,6 +377,9 @@ impl NotesFolder {
         // (which can't be aborted mid-way) may still be running on the same state.
         static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(check) = &self.precheck {
+            check()?;
+        }
         let mut report = Report::default();
         self.check_folder()?;
         let scan = self.scan()?;
@@ -877,6 +892,26 @@ mod tests {
         e.folder.write_file("x.md", "rewritten\n").unwrap();
         e.folder.reconcile().unwrap();
         assert_eq!(e.notes.read(&id).unwrap().unwrap().content, "rewritten\n");
+    }
+
+    #[test]
+    fn a_failing_precheck_touches_nothing() {
+        let e = env();
+        e.folder.write_file("a.md", "one").unwrap();
+        e.folder.reconcile().unwrap();
+        let blocked = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let b = blocked.clone();
+        let folder = NotesFolder::new(e.store.clone(), e.folder.root())
+            .unwrap()
+            .with_precheck(Arc::new(move || {
+                if b.load(std::sync::atomic::Ordering::SeqCst) { anyhow::bail!("no access") } else { Ok(()) }
+            }));
+        // The file seems gone (as with files hidden by Android), but nothing happens.
+        std::fs::remove_file(e.folder.abs("a.md")).unwrap();
+        assert!(folder.reconcile().is_err());
+        assert!(e.notes.all().unwrap().iter().all(|n| !n.deleted));
+        blocked.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(folder.reconcile().unwrap().deleted_locally, 1);
     }
 
     #[test]

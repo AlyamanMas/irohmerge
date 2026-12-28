@@ -97,6 +97,8 @@ pub struct Report {
 }
 
 pub struct KdbxBridge {
+    /// Checked before every round; see `with_precheck`.
+    precheck: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     pw: Arc<Passwords>,
     store: Arc<Store>,
     path: PathBuf,
@@ -132,7 +134,7 @@ pub fn import_file(
     if !pw.vault().is_unlocked() {
         bail!("the password vault is locked");
     }
-    let b = KdbxBridge { pw, store, path: path.to_owned(), keyfile, password: Some(Zeroizing::new(password.to_owned())) };
+    let b = KdbxBridge { pw, store, path: path.to_owned(), keyfile, password: Some(Zeroizing::new(password.to_owned())), precheck: None };
     let db = b.open()?.with_context(|| format!("{} doesn't exist", path.display()))?;
     let key = b.mac_key()?;
     let mut report = ImportReport::default();
@@ -178,7 +180,7 @@ pub fn export_file(
     if password.is_empty() && keyfile.is_none() {
         bail!("set a password (or a key file) for the exported file");
     }
-    let b = KdbxBridge { pw, store, path: path.to_owned(), keyfile, password: Some(Zeroizing::new(password.to_owned())) };
+    let b = KdbxBridge { pw, store, path: path.to_owned(), keyfile, password: Some(Zeroizing::new(password.to_owned())), precheck: None };
     let mut db = KdbxBridge::new_database();
     b.export(&mut db, &mut HashMap::new())?;
     b.save(&db, None)?;
@@ -334,7 +336,13 @@ fn snapshot(db: &Database) -> Vec<Snap> {
 
 impl KdbxBridge {
     pub fn new(pw: Arc<Passwords>, store: Arc<Store>, path: impl Into<PathBuf>, keyfile: Option<PathBuf>) -> Self {
-        KdbxBridge { pw, store, path: path.into(), keyfile, password: None }
+        KdbxBridge { pw, store, path: path.into(), keyfile, password: None, precheck: None }
+    }
+
+    /// Only sync while `check` passes (e.g. while the app may see the file at all).
+    pub fn with_precheck(mut self, check: Arc<dyn Fn() -> Result<()> + Send + Sync>) -> Self {
+        self.precheck = Some(check);
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -479,6 +487,9 @@ impl KdbxBridge {
         // One round at a time in the process (see the notes bridge for why).
         static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(check) = &self.precheck {
+            check()?;
+        }
         if !self.pw.vault().is_unlocked() {
             bail!("the password vault is locked");
         }

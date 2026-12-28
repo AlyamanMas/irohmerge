@@ -270,6 +270,33 @@ fn dav_password(cfg: &DavConfig, data_dir: &Path) -> Result<String> {
     Ok(pw)
 }
 
+/// File (in the data directory) where the Android app records whether it has "All files
+/// access": "granted" or "denied".
+pub const STORAGE_ACCESS_FILE: &str = "storage-access";
+
+/// On Android, a folder or file in shared storage is only fully visible with "All files
+/// access": without it, files of other apps (e.g. notes saved by Obsidian) are silently
+/// left out of listings and would look deleted. So the bridges only sync such paths while
+/// the app has recorded that it has the permission.
+fn storage_check(android: bool, data_dir: &Path, path: &Path) -> Option<irohmerge_notes::Precheck> {
+    let shared = path.starts_with("/storage") || path.starts_with("/sdcard") || path.starts_with("/mnt");
+    if !android || !shared {
+        return None;
+    }
+    let flag = data_dir.join(STORAGE_ACCESS_FILE);
+    let path = path.to_owned();
+    Some(Arc::new(move || {
+        let granted = std::fs::read_to_string(&flag).is_ok_and(|s| s.trim() == "granted");
+        if !granted {
+            bail!(
+                "not syncing {}: irohmerge needs \"All files access\" to see every file there (without it, files of other apps would look deleted)",
+                path.display()
+            );
+        }
+        Ok(())
+    }))
+}
+
 fn title_of(item: &Item) -> String {
     let key = if item.kind == ItemKind::Group { passwords::FIELD_NAME } else { passwords::FIELD_TITLE };
     item.fields.get(key).and_then(|v| v.as_str()).unwrap_or("").to_owned()
@@ -311,7 +338,10 @@ impl App {
         let mut tasks = Vec::new();
         if let Some(folder) = config.notes_folder.as_ref().filter(|_| enabled.contains(&Collection::Notes)) {
             match NotesFolder::new(node.store().clone(), folder) {
-                Ok(notes) => {
+                Ok(mut notes) => {
+                    if let Some(check) = storage_check(cfg!(target_os = "android"), &config.data_dir, folder) {
+                        notes = notes.with_precheck(check);
+                    }
                     let notes = Arc::new(notes);
                     info!("syncing notes with {}", folder.display());
                     tasks.push(tokio::spawn(async move {
@@ -329,12 +359,11 @@ impl App {
 
         let kdbx = match &config.kdbx {
             Some(path) if enabled.contains(&Collection::Passwords) => {
-                let bridge = Arc::new(KdbxBridge::new(
-                    node.passwords().clone(),
-                    node.store().clone(),
-                    path,
-                    config.kdbx_keyfile.clone(),
-                ));
+                let mut bridge = KdbxBridge::new(node.passwords().clone(), node.store().clone(), path, config.kdbx_keyfile.clone());
+                if let Some(check) = storage_check(cfg!(target_os = "android"), &config.data_dir, path) {
+                    bridge = bridge.with_precheck(check);
+                }
+                let bridge = Arc::new(bridge);
                 info!("bridging passwords with {}", path.display());
                 let mut collections = node.watch_collections();
                 let (tx, rx) = tokio::sync::watch::channel(collections.borrow().contains(&Collection::Passwords));
@@ -721,6 +750,20 @@ mod tests {
         app.forget().unwrap();
         assert!(!app.is_remembered());
         app.shutdown().await;
+    }
+
+    #[test]
+    fn shared_storage_needs_all_files_access_on_android() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = Path::new("/storage/emulated/0/Documents/Notes");
+        assert!(storage_check(false, dir.path(), notes).is_none());
+        assert!(storage_check(true, dir.path(), &dir.path().join("private")).is_none());
+        let check = storage_check(true, dir.path(), notes).unwrap();
+        assert!(check().is_err(), "unknown counts as not granted");
+        std::fs::write(dir.path().join(STORAGE_ACCESS_FILE), "denied").unwrap();
+        assert!(check().is_err());
+        std::fs::write(dir.path().join(STORAGE_ACCESS_FILE), "granted\n").unwrap();
+        check().unwrap();
     }
 
     #[tokio::test]

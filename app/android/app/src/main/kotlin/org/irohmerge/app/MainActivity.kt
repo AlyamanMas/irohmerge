@@ -6,7 +6,6 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.os.PowerManager
 import android.provider.OpenableColumns
 import android.provider.Settings
@@ -26,6 +25,12 @@ class MainActivity : FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) receiveShare(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // The user may have just granted (or revoked) "All files access" in the settings.
+        Native.recordStorageAccess(this)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -190,9 +195,7 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun hasAllFilesAccess() =
-        if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
-        else checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+    private fun hasAllFilesAccess() = Native.hasAllFilesAccess(this)
 
     private fun requestAllFilesAccess() {
         if (Build.VERSION.SDK_INT >= 30) {

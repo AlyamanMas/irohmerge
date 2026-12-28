@@ -41,8 +41,29 @@ object Native {
     /** Must match the Flutter side (`getApplicationSupportDirectory()/irohmerge`). */
     fun dataDir(context: Context) = File(context.filesDir, "irohmerge").absolutePath
 
+    /** Whether the app may see every file in shared storage ("All files access"). */
+    fun hasAllFilesAccess(context: Context): Boolean =
+        if (android.os.Build.VERSION.SDK_INT >= 30) android.os.Environment.isExternalStorageManager()
+        else context.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    /**
+     * Tell the Rust side whether it may see every file in shared storage. Without it, files
+     * of other apps are hidden from listings, so the notes folder and KeePass file there are
+     * not synced (they would look deleted). Must match `STORAGE_ACCESS_FILE` in the app crate.
+     */
+    fun recordStorageAccess(context: Context) {
+        try {
+            val dir = File(dataDir(context)).apply { mkdirs() }
+            File(dir, "storage-access").writeText(if (hasAllFilesAccess(context)) "granted" else "denied")
+        } catch (e: Exception) {
+            android.util.Log.w("irohmerge", "recording storage access", e)
+        }
+    }
+
     fun start(context: Context) {
         attach(context)
+        recordStorageAccess(context)
         invoke("start", JSONObject().put("dataDir", dataDir(context)).put("defaultName", "Android phone"))
         // Unlock the password vault with a remembered key, if any.
         VaultKeyStore.load(context)?.let { key ->
