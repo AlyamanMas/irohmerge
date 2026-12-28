@@ -396,7 +396,14 @@ impl SettingsStore for TomlSettings {
         // keep the file's permissions.
         let target = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
         let tmp = target.with_extension("toml.tmp");
-        std::fs::write(&tmp, out)?;
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(out.as_bytes())?;
+            // On disk before it replaces the old file: an empty configuration after a power
+            // cut would start a different (empty, unpaired) device.
+            f.sync_all()?;
+        }
         if let Ok(m) = std::fs::metadata(&target) {
             std::fs::set_permissions(&tmp, m.permissions())?;
         }

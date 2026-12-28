@@ -196,7 +196,13 @@ fn write_new_file(path: &Path, data: &[u8], overwrite: bool) -> Result<()> {
     }
     let name = path.file_name().context("no file name")?.to_string_lossy();
     let tmp = path.with_file_name(format!(".{name}.irohmerge-tmp"));
-    std::fs::write(&tmp, data).with_context(|| format!("writing {}", tmp.display()))?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
+        f.write_all(data)?;
+        // An export is often a backup: it must really be on disk once we say it's done.
+        f.sync_all()?;
+    }
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
