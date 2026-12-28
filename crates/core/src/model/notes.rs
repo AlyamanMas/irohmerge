@@ -81,6 +81,84 @@ fn get_str(d: &AutoCommit, key: &str) -> Result<Option<String>> {
     })
 }
 
+/// Replace the text `t` with `new`, recording the difference line by line: unchanged lines
+/// stay, removed lines are deleted, and new lines are inserted whole. A line edited only a
+/// little (most of it unchanged) is edited in place, so concurrent edits of one line merge.
+///
+/// A plain character diff would build new lines partly out of characters of old ones (the
+/// "t" and the line break of a replaced line, say). When another device deletes or changes
+/// the old line meanwhile, those characters go with it, and the merged text comes out with
+/// new lines cut apart or run together. Here new text is always inserted in one piece, so
+/// it reaches every device intact.
+fn update_text_by_lines(d: &mut AutoCommit, t: &ObjId, new: &str) -> Result<()> {
+    let old = d.text(t)?;
+    if old == new {
+        return Ok(());
+    }
+    let old_lines: Vec<&str> = old.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = new.split_inclusive('\n').collect();
+    // Position (in characters) where each old line starts.
+    let mut start = Vec::with_capacity(old_lines.len() + 1);
+    let mut at = 0;
+    start.push(0);
+    for l in &old_lines {
+        at += l.chars().count();
+        start.push(at);
+    }
+    // (position in the old text, characters deleted, text inserted), in order.
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    for op in similar::capture_diff_slices_deadline(similar::Algorithm::Myers, &old_lines, &new_lines, Some(deadline)) {
+        match op {
+            similar::DiffOp::Equal { .. } => {}
+            similar::DiffOp::Delete { old_index, old_len, .. } => {
+                edits.push((start[old_index], start[old_index + old_len] - start[old_index], String::new()));
+            }
+            similar::DiffOp::Insert { old_index, new_index, new_len } => {
+                edits.push((start[old_index], 0, new_lines[new_index..new_index + new_len].concat()));
+            }
+            similar::DiffOp::Replace { old_index, old_len, new_index, new_len } => {
+                let within = (old_len == 1 && new_len == 1)
+                    .then(|| edit_within_line(old_lines[old_index], new_lines[new_index]))
+                    .flatten();
+                match within {
+                    Some((at, del, ins)) => edits.push((start[old_index] + at, del, ins)),
+                    None => edits.push((
+                        start[old_index],
+                        start[old_index + old_len] - start[old_index],
+                        new_lines[new_index..new_index + new_len].concat(),
+                    )),
+                }
+            }
+        }
+    }
+    let mut shift: isize = 0;
+    for (pos, del, ins) in edits {
+        let at = (pos as isize + shift) as usize;
+        d.splice_text(t, at, del as isize, &ins)?;
+        shift += ins.chars().count() as isize - del as isize;
+    }
+    if d.text(t)? != new {
+        // Can't happen; but never store anything but the intended text.
+        d.update_text(t, new)?;
+    }
+    Ok(())
+}
+
+/// An edit of `old` into `new` as one splice (offset, characters deleted, text inserted),
+/// if the two are mostly the same (a word changed, text added at the end, ...).
+fn edit_within_line(old: &str, new: &str) -> Option<(usize, usize, String)> {
+    let o: Vec<char> = old.chars().collect();
+    let n: Vec<char> = new.chars().collect();
+    let pre = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
+    let max_suf = o.len().min(n.len()) - pre;
+    let suf = o.iter().rev().zip(n.iter().rev()).take(max_suf).take_while(|(a, b)| a == b).count();
+    if (pre + suf) * 2 < o.len().max(n.len()) {
+        return None;
+    }
+    Some((pre, o.len() - pre - suf, n[pre..n.len() - suf].iter().collect()))
+}
+
 fn read_note(id: &DocId, d: &mut AutoCommit) -> Result<Note> {
     let heads = d.get_heads();
     let content = match content_obj(d)? {
@@ -132,7 +210,7 @@ impl Notes {
         self.store.update(C, &id, origin, |d| {
             d.put(ROOT, "path", path)?;
             let t = content_obj(d)?.context("missing content")?;
-            d.update_text(&t, content)?;
+            update_text_by_lines(d, &t, content)?;
             d.put(ROOT, "modified", now_ms())?;
             Ok(())
         })?;
@@ -147,7 +225,7 @@ impl Notes {
                 None => d.put_object(ROOT, "content", ObjType::Text)?,
             };
             if d.text(&t)? != content {
-                d.update_text(&t, content)?;
+                update_text_by_lines(d, &t, content)?;
                 d.put(ROOT, "modified", now_ms())?;
             }
             Ok(())
@@ -179,7 +257,7 @@ impl Notes {
                 None => fork.put_object(ROOT, "content", ObjType::Text)?,
             };
             if fork.text(&t)? != content {
-                fork.update_text(&t, content)?;
+                update_text_by_lines(&mut fork, &t, content)?;
                 fork.put(ROOT, "modified", now_ms())?;
             }
             fork.commit();
@@ -226,6 +304,38 @@ mod tests {
         ] {
             assert!(validate_path(bad).is_err(), "{bad:?} should be rejected");
         }
+    }
+
+    fn merged(base: &str, a: &str, b: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let sa = Store::open(&dir.path().join("a"), automerge::ActorId::random()).unwrap();
+        let sb = Store::open(&dir.path().join("b"), automerge::ActorId::random()).unwrap();
+        let (na, nb) = (Notes::new(sa.clone()), Notes::new(sb.clone()));
+        let id = na.create("n.md", base, Origin::Local("t")).unwrap();
+        let mut d = sa.read(C, &id, |d| d.fork()).unwrap().unwrap();
+        sb.update(C, &id, Origin::Local("t"), |x| Ok(x.merge(&mut d)?)).unwrap();
+        na.set_content(&id, a, Origin::Local("t")).unwrap();
+        nb.set_content(&id, b, Origin::Local("t")).unwrap();
+        let mut d = sb.read(C, &id, |d| d.fork()).unwrap().unwrap();
+        sa.update(C, &id, Origin::Local("t"), |x| Ok(x.merge(&mut d)?)).unwrap();
+        na.read(&id).unwrap().unwrap().content
+    }
+
+    #[test]
+    fn new_lines_stay_whole_when_old_ones_change_elsewhere() {
+        // One device rewrites a line, the other deletes it: the new line comes through
+        // whole (a character diff would reuse "t" and the line break of the old line, and
+        // lose them with it).
+        assert_eq!(merged("t3abc\nnext\n", "t18xyz\nnext\n", "next\n"), "t18xyz\nnext\n");
+        // Both replace the same line: both new lines are kept, neither cut apart.
+        let m = merged("old line\n", "first version\n", "second take\n");
+        assert!(m.contains("first version\n") && m.contains("second take\n"), "{m:?}");
+        // Edits of different lines.
+        assert_eq!(merged("a\nb\nc\n", "A\nb\nc\n", "a\nb\nC\n"), "A\nb\nC\n");
+        // Small edits of the same line still merge within it.
+        assert_eq!(merged("Meeting at 5\n", "Meeting at 6\n", "Meeting at 5 sharp\n"), "Meeting at 6 sharp\n");
+        // Text without a final line break, and non-ASCII text.
+        assert_eq!(merged("ä\nö", "ä\nö ü", "é\nä\nö"), "é\nä\nö ü");
     }
 
     #[test]
