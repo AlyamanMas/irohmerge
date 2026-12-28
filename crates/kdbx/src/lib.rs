@@ -178,7 +178,7 @@ pub fn export_file(
     let b = KdbxBridge { pw, store, path: path.to_owned(), keyfile, password: Some(Zeroizing::new(password.to_owned())) };
     let mut db = KdbxBridge::new_database();
     b.export(&mut db, &mut HashMap::new())?;
-    b.save(&db)?;
+    b.save(&db, None)?;
     let n = snapshot(&db).iter().filter(|s| s.kind == ItemKind::Entry).count();
     info!(entries = n, file = %path.display(), "exported passwords");
     Ok(n)
@@ -417,7 +417,10 @@ impl KdbxBridge {
         db
     }
 
-    fn save(&self, db: &Database) -> Result<()> {
+    /// Write the database. With `expected`, only if the file is still as it was when it was
+    /// read (see [`file_stamp`]); otherwise someone saved it meanwhile, and writing would
+    /// lose their change.
+    fn save(&self, db: &Database, expected: Option<Option<FileStamp>>) -> Result<()> {
         let dir = self.path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
         // A symlinked database (e.g. into a synced folder) is written where it really is, so
@@ -458,6 +461,12 @@ impl KdbxBridge {
             f.write_all(&buf)?;
             f.sync_all()?;
         }
+        if let Some(expected) = expected
+            && file_stamp(&path) != expected
+        {
+            let _ = std::fs::remove_file(&tmp);
+            bail!("{} was changed while syncing; trying again", path.display());
+        }
         std::fs::rename(&tmp, &path)?;
         Ok(())
     }
@@ -472,6 +481,8 @@ impl KdbxBridge {
         let mut shadows = self.shadows()?;
 
         // ---- import ----
+        // Taken before reading, so any later change is noticed before writing.
+        let stamp = file_stamp(&self.path);
         let existing = self.open()?;
         if let Some(db) = &existing {
             let root = db.root().id().uuid();
@@ -506,7 +517,7 @@ impl KdbxBridge {
         let mut history_map: HashMap<DocId, BTreeMap<String, String>> = HashMap::new();
         self.export(&mut db, &mut history_map)?;
         if db != before || !self.path.exists() {
-            self.save(&db)?;
+            self.save(&db, Some(stamp))?;
             report.file_written = true;
         }
 
@@ -876,16 +887,21 @@ impl KdbxBridge {
     pub async fn run(self: Arc<Self>, mut unlocked: tokio::sync::watch::Receiver<bool>) -> Result<()> {
         let (tx, mut rx) = mpsc::unbounded_channel::<()>();
         let watch_tx = tx.clone();
-        let file_name = self.path.file_name().map(|f| f.to_owned());
+        // A symlinked file is saved (by KeePassXC too) where the link points: watch both.
+        let real = std::fs::canonicalize(&self.path).ok().filter(|r| *r != self.path);
+        let names: Vec<_> = [Some(&self.path), real.as_ref()].into_iter().flatten().filter_map(|p| p.file_name().map(|f| f.to_owned())).collect();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(ev) = res
-                && ev.paths.iter().any(|p| p.file_name() == file_name.as_deref()) {
+                && ev.paths.iter().any(|p| p.file_name().is_some_and(|f| names.iter().any(|n| n == f))) {
                     let _ = watch_tx.send(());
                 }
         })?;
         let dir = self.path.parent().unwrap_or(Path::new(".")).to_owned();
         std::fs::create_dir_all(&dir)?;
         notify::Watcher::watch(&mut watcher, &dir, notify::RecursiveMode::NonRecursive)?;
+        if let Some(real_dir) = real.as_ref().and_then(|r| r.parent()).filter(|d| *d != dir) {
+            notify::Watcher::watch(&mut watcher, real_dir, notify::RecursiveMode::NonRecursive)?;
+        }
         let mut events = self.store.subscribe();
         let _ = tx.send(());
         loop {
@@ -912,6 +928,13 @@ impl KdbxBridge {
             }
         }
     }
+}
+
+/// Size and modification time of a file (following links), `None` if it doesn't exist.
+type FileStamp = (u64, Option<std::time::SystemTime>);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()))
 }
 
 fn tags_of(item: &Item) -> Vec<String> {
@@ -956,8 +979,22 @@ mod tests {
             db.config.kdf_config = KdfConfig::Argon2id { iterations: 1, memory: 1 << 20, parallelism: 1, version };
         }
         db.config.version = keepass::config::DatabaseVersion::KDB4(0);
-        bridge.save(&db).unwrap();
+        bridge.save(&db, None).unwrap();
         let reopened = bridge.open().unwrap().unwrap();
         assert!(matches!(reopened.config.version, keepass::config::DatabaseVersion::KDB4(1)));
+
+        // Saved by someone else after it was read: not overwritten.
+        let path = dir.path().join("x.kdbx");
+        let stamp = file_stamp(&path);
+        std::fs::write(&path, b"saved by KeePassXC meanwhile").unwrap();
+        assert!(bridge.save(&db, Some(stamp)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"saved by KeePassXC meanwhile");
+        // Created meanwhile, when it didn't exist when read.
+        let new = KdbxBridge::new(bridge.pw.clone(), bridge.store.clone(), dir.path().join("y.kdbx"), None);
+        let stamp = file_stamp(&new.path);
+        std::fs::write(&new.path, b"x").unwrap();
+        assert!(new.save(&db, Some(stamp)).is_err());
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert!(!left.iter().any(|n| n.to_string_lossy().ends_with("irohmerge-tmp")), "{left:?}");
     }
 }
