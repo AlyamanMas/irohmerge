@@ -51,6 +51,10 @@ const TRASH_DAYS: u64 = 30;
 /// file whether the write happened, instead of taking our own write for a user's edit (and
 /// applying its changes a second time).
 const PENDING: &str = "notes-pending";
+/// Versions of each note written to its file since the file was last edited here (see
+/// `edit_base`), most recent last.
+const WRITTEN: &str = "notes-written";
+const WRITTEN_KEEP: usize = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Shadow {
@@ -213,6 +217,18 @@ fn file_paths(notes: &[Note]) -> HashMap<DocId, String> {
     out
 }
 
+/// How many lines differ between two texts (ignoring order).
+fn line_distance(a: &str, b: &str) -> usize {
+    let mut counts: HashMap<&str, i64> = HashMap::new();
+    for l in a.lines() {
+        *counts.entry(l).or_insert(0) += 1;
+    }
+    for l in b.lines() {
+        *counts.entry(l).or_insert(0) -= 1;
+    }
+    counts.values().map(|n| n.unsigned_abs() as usize).sum()
+}
+
 /// Whether `file` contains the change from `before` to `after` (by lines): all lines it
 /// added, or if it added none, none of the lines it removed.
 fn shows_change(before: &str, after: &str, file: &str) -> bool {
@@ -299,11 +315,55 @@ impl NotesFolder {
             None => vec![
                 KvWrite { table: MTIME, key: key.clone(), value: None },
                 KvWrite { table: SHADOW, key: key.clone(), value: None },
+                KvWrite { table: WRITTEN, key: key.clone(), value: None },
             ],
         }
         .into_iter()
         .chain([KvWrite { table: PENDING, key, value: None }])
         .collect())
+    }
+
+    fn remember_written(&self, id: &DocId, heads: Vec<[u8; 32]>) -> Result<()> {
+        let key = id.to_hex();
+        let mut list: Vec<Vec<[u8; 32]>> =
+            self.store.kv_get(WRITTEN, &key)?.and_then(|b| postcard::from_bytes(&b).ok()).unwrap_or_default();
+        list.retain(|h| *h != heads);
+        list.push(heads);
+        if list.len() > WRITTEN_KEEP {
+            list.remove(0);
+        }
+        self.store.kv_put(WRITTEN, &key, &postcard::to_stdvec(&list)?)
+    }
+
+    /// The version a local edit is based on. Normally the one the file last had from us.
+    /// But an editor that doesn't reload files saves its (stale) copy over a newer version
+    /// we wrote meanwhile; taken as based on the newer one, that save would delete everything
+    /// added since. So of the versions we wrote since the file was last edited here, take
+    /// the one the new content is closest to. (If unsure, this keeps text: deleting exactly
+    /// what arrived meanwhile may need a second try.)
+    fn edit_base(&self, id: &DocId, shadow: &Shadow, content: &str) -> Result<Vec<ChangeHash>> {
+        let latest = change_hashes(&shadow.heads);
+        let written: Vec<Vec<[u8; 32]>> =
+            self.store.kv_get(WRITTEN, &id.to_hex())?.and_then(|b| postcard::from_bytes(&b).ok()).unwrap_or_default();
+        if written.iter().all(|h| *h == shadow.heads) {
+            return Ok(latest);
+        }
+        let distance = |base: &[ChangeHash]| -> Result<Option<usize>> {
+            Ok(self.notes.content_at(id, base)?.map(|old| line_distance(&old, content)))
+        };
+        let Some(mut best_distance) = distance(&latest)? else { return Ok(latest) };
+        let mut best = latest;
+        for heads in written.iter().rev().filter(|h| **h != shadow.heads) {
+            let heads = change_hashes(heads);
+            if let Some(d) = distance(&heads)?
+                && d < best_distance
+            {
+                debug!(doc = %id, "the edit is based on an earlier version of the file");
+                best_distance = d;
+                best = heads;
+            }
+        }
+        Ok(best)
     }
 
     /// Record that the file of note `id` is about to become `s` (see [`PENDING`]).
@@ -617,6 +677,7 @@ impl NotesFolder {
                     self.begin(id, &s)?;
                     self.write_file(path, &n.content)?;
                     report.written += 1;
+                    self.remember_written(id, heads_of(&n.heads))?;
                     self.set_shadow(id, Some(&s))?;
                     shadows.insert(*id, s);
                     continue;
@@ -630,12 +691,13 @@ impl NotesFolder {
                     // the export below brings the file up to date with the rest.
                     // Edited here after being deleted elsewhere: keep it.
                     let mut s = None;
-                    let base = change_hashes(&shadow.heads);
+                    let base = self.edit_base(id, shadow, content)?;
                     self.notes.edit_from_with_kv(id, &base, content, true, ORIGIN, |version| {
                         let new = Shadow { path: path.clone(), hash: h, heads: heads_of(version) };
-                        let writes = self.shadow_writes(id, Some(&new));
+                        let mut writes = self.shadow_writes(id, Some(&new)).unwrap_or_default();
+                        writes.push(KvWrite { table: WRITTEN, key: id.to_hex(), value: None });
                         s = Some(new);
-                        writes.unwrap_or_default()
+                        writes
                     })?;
                     shadows.insert(*id, s.expect("set by the update"));
                     report.imported += 1;
@@ -790,6 +852,7 @@ impl NotesFolder {
                 began = true;
                 self.write_file(&path, &note.content)?;
                 report.written += 1;
+                self.remember_written(&note.id, heads_of(&note.heads))?;
             }
             let s = Shadow { path, hash: h, heads: heads_of(&note.heads) };
             // Compared with the saved shadow, not `shadow`: after moving the file, only the
@@ -1071,6 +1134,26 @@ mod tests {
         folder.reconcile().unwrap();
         assert_eq!(e.notes.read(&id).unwrap().unwrap().content, "one\ntwo, edited\nthree\nfour\n");
         assert_eq!(file(&e, "x.md").as_deref(), Some("one\ntwo, edited\nthree\nfour\n"));
+    }
+
+    #[test]
+    fn an_editor_saving_a_stale_copy_doesnt_delete_what_arrived_meanwhile() {
+        let e = env();
+        let id = e.notes.create("x.md", "a\nb\n", REMOTE).unwrap();
+        e.folder.reconcile().unwrap();
+        // An editor has the file open ("a", "b"). A line arrives from another device and is
+        // written to the file; the editor doesn't reload, and saves its copy with an edit.
+        e.notes.set_content(&id, "a\nb\nc\n", REMOTE).unwrap();
+        e.folder.reconcile().unwrap();
+        std::fs::write(e.folder.abs("x.md"), "a\nB\n").unwrap();
+        e.folder.reconcile().unwrap();
+        assert_eq!(e.notes.read(&id).unwrap().unwrap().content, "a\nB\nc\n");
+        assert_eq!(file(&e, "x.md").as_deref(), Some("a\nB\nc\n"));
+        // Deleting the line on purpose works (once the file has it).
+        std::fs::write(e.folder.abs("x.md"), "a\nB\n").unwrap();
+        e.folder.reconcile().unwrap();
+        assert_eq!(e.notes.read(&id).unwrap().unwrap().content, "a\nB\n");
+        assert_eq!(e.folder.reconcile().unwrap(), Report::default());
     }
 
     #[test]
