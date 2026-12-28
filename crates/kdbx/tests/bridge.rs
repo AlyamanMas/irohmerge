@@ -160,9 +160,20 @@ fn import_edit_export_roundtrip() {
     assert_eq!(db.entry(eid).unwrap().parent().id().uuid(), bin);
     assert_eq!(d.bridge.reconcile().unwrap(), Default::default());
 
-    // Removing it from the recycle bin deletes it for good.
+    // Missing from the recycle bin without the file recording a deletion (an older copy
+    // of the file, say): kept, and back in the bin.
     let mut db = open(&d.path);
     db.entry_mut(eid).unwrap().remove();
+    save(&db, &d.path);
+    let r = d.bridge.reconcile().unwrap();
+    assert_eq!((r.deleted_items, r.file_written), (0, true), "{r:?}");
+    assert_eq!(open(&d.path).entry(eid).unwrap().parent().id().uuid(), bin);
+
+    // Removing it from the recycle bin (KeePass records the deletion in the file) deletes
+    // it for good.
+    let mut db = open(&d.path);
+    db.entry_mut(eid).unwrap().remove();
+    db.deleted_objects.insert(eid.uuid(), Some(chrono::Utc::now().naive_utc()));
     save(&db, &d.path);
     assert_eq!(d.bridge.reconcile().unwrap().deleted_items, 1);
     assert!(d.pw.read(&doc).unwrap().unwrap().deleted);
@@ -380,12 +391,22 @@ fn replaced_values_stay_in_the_history() {
     let id = DocId(*eid.uuid().as_bytes());
     let backup = std::fs::read(&d.path).unwrap();
 
-    // Changed later, then the older copy is put back: v2 stays in the history.
+    // Changed later, then the older copy is put back. A copy the bridge has seen before is
+    // recognized: nothing in it is taken, and the file is brought up to date.
     let mut db = open(&d.path);
     keepassxc_edit(&mut db, eid, "Password", "v2", 60);
     save(&db, &d.path);
     d.bridge.reconcile().unwrap();
     std::fs::write(&d.path, &backup).unwrap();
+    assert!(d.bridge.reconcile().unwrap().file_written);
+    assert_eq!(field(&d, &id, passwords::FIELD_PASSWORD).as_deref(), Some("v2"));
+    assert_eq!(open(&d.path).entry(eid).unwrap().get_password(), Some("v2"));
+    assert_eq!(d.bridge.reconcile().unwrap(), Default::default());
+    // One it never saw (the same content saved again elsewhere, say) is taken as an edit
+    // made a while ago: v2 stays in the history.
+    let mut unseen = Vec::new();
+    Database::open(&mut backup.as_slice(), key()).unwrap().save(&mut unseen, key()).unwrap();
+    std::fs::write(&d.path, &unseen).unwrap();
     d.bridge.reconcile().unwrap();
     assert_eq!(field(&d, &id, passwords::FIELD_PASSWORD).as_deref(), Some("v1"));
     assert!(history_passwords(&d, &id).contains(&"v2".to_owned()), "{:?}", history_passwords(&d, &id));

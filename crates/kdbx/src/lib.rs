@@ -46,8 +46,12 @@ pub const ORIGIN: Origin = Origin::Local("kdbx");
 /// Name of the vault secret holding the kdbx master password.
 pub const PASSWORD_SECRET: &str = "kdbx-password";
 const SHADOW: &str = "kdbx-shadow";
-/// Which database the shadows belong to: the UUID of its root group.
+/// Which database the shadows belong to: the UUID of its root group. Also the hash of the
+/// file's latest version ("last").
 const FILE: &str = "kdbx-file";
+/// Hashes of file versions seen (read or written), to recognize an older copy put back.
+const SEEN: &str = "kdbx-seen";
+const SEEN_KEEP: u64 = 500;
 const FIELD_NOTES_GROUP: &str = "s:Notes";
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,7 +139,7 @@ pub fn import_file(
         bail!("the password vault is locked");
     }
     let b = KdbxBridge { pw, store, path: path.to_owned(), keyfile, password: Some(Zeroizing::new(password.to_owned())), precheck: None };
-    let db = b.open()?.with_context(|| format!("{} doesn't exist", path.display()))?;
+    let (db, _) = b.open()?.with_context(|| format!("{} doesn't exist", path.display()))?;
     let key = b.mac_key()?;
     let mut report = ImportReport::default();
     for snap in snapshot(&db) {
@@ -406,15 +410,45 @@ impl KdbxBridge {
         Ok(out)
     }
 
-    fn open(&self) -> Result<Option<Database>> {
-        let mut f = match std::fs::File::open(&self.path) {
-            Ok(f) => f,
+    /// The database, and a hash of the file's bytes.
+    fn open(&self) -> Result<Option<(Database, [u8; 32])>> {
+        let bytes = match std::fs::read(&self.path) {
+            Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e).with_context(|| format!("opening {}", self.path.display())),
         };
-        let db = Database::open(&mut f, self.key()?)
+        let db = Database::open(&mut bytes.as_slice(), self.key()?)
             .with_context(|| format!("opening {} (wrong password or key file?)", self.path.display()))?;
-        Ok(Some(db))
+        Ok(Some((db, *blake3::hash(&bytes).as_bytes())))
+    }
+
+    /// Whether the file is a version seen before, but not the latest: an older copy put back
+    /// (from a backup, a sync tool's old version, ...). Saving encrypts with fresh random
+    /// values, so two saves never give the same bytes.
+    fn is_older_copy(&self, hash: &[u8; 32]) -> Result<bool> {
+        let last = self.store.kv_get(FILE, "last")?;
+        Ok(last.as_deref() != Some(hash.as_slice()) && self.store.kv_get(SEEN, &data_encoding::HEXLOWER.encode(hash))?.is_some())
+    }
+
+    /// Remember a version of the file as seen, and as the latest.
+    fn seen(&self, hash: &[u8; 32]) -> Result<()> {
+        let n = self
+            .store
+            .kv_get(FILE, "seen-count")?
+            .and_then(|b| Some(u64::from_be_bytes(b.try_into().ok()?)))
+            .unwrap_or(0)
+            + 1;
+        self.store.kv_put(SEEN, &data_encoding::HEXLOWER.encode(hash), &n.to_be_bytes())?;
+        self.store.kv_put(FILE, "seen-count", &n.to_be_bytes())?;
+        self.store.kv_put(FILE, "last", hash)?;
+        if n % 100 == 0 {
+            for (k, v) in self.store.kv_scan(SEEN, "")? {
+                if v.try_into().map(u64::from_be_bytes).is_ok_and(|m| m + SEEN_KEEP < n) {
+                    self.store.kv_delete(SEEN, &k)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn new_database() -> Database {
@@ -431,7 +465,8 @@ impl KdbxBridge {
     /// Write the database. With `expected`, only if the file is still as it was when it was
     /// read (see [`file_stamp`]); otherwise someone saved it meanwhile, and writing would
     /// lose their change.
-    fn save(&self, db: &Database, expected: Option<Option<FileStamp>>) -> Result<()> {
+    /// Returns a hash of the bytes written.
+    fn save(&self, db: &Database, expected: Option<Option<FileStamp>>) -> Result<[u8; 32]> {
         let dir = self.path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
         // A symlinked database (e.g. into a synced folder) is written where it really is, so
@@ -479,7 +514,7 @@ impl KdbxBridge {
             bail!("{} was changed while syncing; trying again", path.display());
         }
         std::fs::rename(&tmp, &path)?;
-        Ok(())
+        Ok(*blake3::hash(&buf).as_bytes())
     }
 
     /// Run one reconciliation round. Requires the vault to be unlocked.
@@ -501,7 +536,16 @@ impl KdbxBridge {
         // Taken before reading, so any later change is noticed before writing.
         let stamp = file_stamp(&self.path);
         let existing = self.open()?;
-        if let Some(db) = &existing {
+        let older_copy = match &existing {
+            Some((_, hash)) => self.is_older_copy(hash)?,
+            None => false,
+        };
+        if older_copy {
+            // Nothing in it is news: what it lacks (entries, history, ...) was added since,
+            // and what it has is outdated. Write the current state over it.
+            info!(path = %self.path.display(), "an older copy of the kdbx file was put back; updating it");
+        }
+        if let Some((db, hash)) = existing.as_ref().filter(|_| !older_copy) {
             let root = db.root().id().uuid();
             if self.store.kv_get(FILE, "root")?.as_deref() != Some(root.as_bytes().as_slice()) && !shadows.is_empty() {
                 // Another database than the one last synced: nothing missing from it was
@@ -519,17 +563,20 @@ impl KdbxBridge {
                     report.imported_items += 1;
                 }
             }
-            self.apply_removals(&shadows, &in_file, &mut report)?;
+            let deleted: BTreeSet<DocId> = db.deleted_objects.keys().map(|u| DocId(*u.as_bytes())).collect();
+            self.apply_removals(&shadows, &in_file, &deleted, &mut report)?;
             shadows.retain(|id, _| in_file.contains(id));
+            self.seen(hash)?;
         }
 
         // ---- export ----
-        let mut db = existing.unwrap_or_else(Self::new_database);
+        let mut db = existing.map(|(db, _)| db).unwrap_or_else(Self::new_database);
         let before = db.clone();
         let mut history_map: HashMap<DocId, BTreeMap<String, String>> = HashMap::new();
         self.export(&mut db, &mut history_map)?;
         if db != before || !self.path.exists() {
-            self.save(&db, Some(stamp))?;
+            let hash = self.save(&db, Some(stamp))?;
+            self.seen(&hash)?;
             report.file_written = true;
         }
 
@@ -557,7 +604,18 @@ impl KdbxBridge {
     /// from the recycle bin is deleted for good (its keys shredded on every device). Anything
     /// else goes to the recycle bin, so a file that lost entries some other way (an older
     /// backup put back, another app rewriting it) can't destroy them.
-    fn apply_removals(&self, shadows: &HashMap<DocId, Shadow>, in_file: &BTreeSet<DocId>, report: &mut Report) -> Result<()> {
+    ///
+    /// Something missing from the file's recycle bin only counts as removed from it when the
+    /// file records the deletion (KeePass lists permanently deleted items in the file, see
+    /// `deleted`). An older copy of the file simply doesn't have items added since, some of
+    /// which may be in the recycle bin by now; they stay there.
+    fn apply_removals(
+        &self,
+        shadows: &HashMap<DocId, Shadow>,
+        in_file: &BTreeSet<DocId>,
+        deleted: &BTreeSet<DocId>,
+        report: &mut Report,
+    ) -> Result<()> {
         let gone: BTreeSet<DocId> = shadows.keys().filter(|id| !in_file.contains(id)).copied().collect();
         let bin = passwords::recycle_bin();
         // Whether an item was in the recycle bin (or is it), as the file last had it.
@@ -574,7 +632,9 @@ impl KdbxBridge {
         };
         for id in &gone {
             let live = self.pw.read(id)?.is_some_and(|i| !i.deleted);
-            if in_bin(id) {
+            if in_bin(id) && !deleted.contains(id) {
+                debug!(%id, "item missing from the kdbx recycle bin without being deleted there; keeping it");
+            } else if in_bin(id) {
                 debug!(%id, "item removed from the kdbx recycle bin");
                 self.pw.delete_permanently(id, ORIGIN)?;
                 report.deleted_items += 1;
@@ -659,6 +719,7 @@ impl KdbxBridge {
                         updates.insert(k.clone(), None);
                     }
                 }
+                let values_changed = !updates.is_empty();
                 if current.as_ref().is_none_or(|c| c.deleted) {
                     // Deleted elsewhere but still in the file: the export removes it, unless
                     // it was edited here, in which case it is brought back.
@@ -699,7 +760,14 @@ impl KdbxBridge {
                     meta.parent = Some(snap.parent);
                 }
                 if sh.times != (snap.times.created, snap.times.modified, snap.times.expires) {
-                    meta.times = Some(snap.times.clone());
+                    let mut times = snap.times.clone();
+                    // An older version put back doesn't make the entry older: what it replaced
+                    // is in the history now, and a still older copy must be recognized as older
+                    // than that (or the history it lacks would count as deleted).
+                    if let Some(cur) = current.as_ref().filter(|_| snap.times.modified < sh.times.1) {
+                        times.modified = times.modified.max(cur.times.modified).max(sh.times.1);
+                    }
+                    meta.times = Some(times);
                 }
                 if sh.icon != snap.icon {
                     meta.icon = Some(snap.icon);
@@ -715,10 +783,19 @@ impl KdbxBridge {
                     }
                 }
                 let file_ids: BTreeSet<&String> = snap.history.iter().map(|h| &h.file_id).collect();
+                // A history entry missing from the file was deleted there (KeePassXC's
+                // history tab), unless the file is an older copy, which lacks what was added
+                // since. Deleting history changes nothing else, while an older copy also has
+                // older values: so only when the values are as synced (and the times say the
+                // entry isn't older). Entries we added to keep values safe (replaced versions,
+                // concurrent edits) are never deleted that way; that takes the app.
+                let as_synced = !values_changed && snap.times.modified >= sh.times.1;
                 let removed: Vec<String> = sh
                     .history
                     .iter()
-                    .filter(|(fid, _)| !file_ids.contains(fid))
+                    .filter(|(fid, cid)| {
+                        as_synced && !file_ids.contains(fid) && !cid.starts_with("kept-") && !cid.starts_with("conflict-")
+                    })
                     .map(|(_, cid)| cid.clone())
                     .collect();
                 if !removed.is_empty() {
@@ -1062,7 +1139,7 @@ mod tests {
         }
         db.config.version = keepass::config::DatabaseVersion::KDB4(0);
         bridge.save(&db, None).unwrap();
-        let reopened = bridge.open().unwrap().unwrap();
+        let (reopened, _) = bridge.open().unwrap().unwrap();
         assert!(matches!(reopened.config.version, keepass::config::DatabaseVersion::KDB4(1)));
 
         // Saved by someone else after it was read: not overwritten.
