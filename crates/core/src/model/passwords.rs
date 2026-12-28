@@ -772,7 +772,7 @@ mod tests {
         for d in [&a, &b, &c] {
             let item = d.pw.read(&id).unwrap().unwrap();
             assert_eq!(item.fields[FIELD_PASSWORD].as_str(), Some("newest"));
-            let mut old: Vec<_> = item
+            let old: Vec<_> = item
                 .history
                 .iter()
                 .filter_map(|h| h.fields.get(FIELD_PASSWORD).and_then(|v| v.as_str()).map(str::to_owned))
