@@ -31,7 +31,7 @@ use irohmerge_core::crypto::{self, SecretKey32};
 use irohmerge_core::model::passwords::{
     self, FIELD_NAME, FIELD_TAGS, Item, ItemKind, MetaUpdate, Passwords, PlainValue, Times,
 };
-use irohmerge_core::store::{Origin, Store};
+use irohmerge_core::store::{KvWrite, Origin, Store};
 use irohmerge_core::{Collection, DocId};
 use keepass::config::KdfConfig;
 use keepass::db::{Entry, EntryId, GroupId, History, Icon, Value};
@@ -49,6 +49,10 @@ const SHADOW: &str = "kdbx-shadow";
 /// Which database the shadows belong to: the UUID of its root group. Also the hash of the
 /// file's latest version ("last").
 const FILE: &str = "kdbx-file";
+/// The shadows a round is about to give items, recorded before writing the file: if the
+/// process stops before they are saved, the next round can tell our own write from an edit
+/// (and doesn't apply what we wrote as if it were new, undoing changes made since).
+const PENDING: &str = "kdbx-pending";
 /// Hashes of file versions seen (read or written), to recognize an older copy put back.
 const SEEN: &str = "kdbx-seen";
 const SEEN_KEEP: u64 = 500;
@@ -88,6 +92,31 @@ struct HistSnap {
     file_id: String,
     time: i64,
     fields: BTreeMap<String, PlainValue>,
+}
+
+thread_local! {
+    static FAULT_IN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// For tests: make the `n`-th step from now of a round on this thread fail, as if the
+/// process died there. 0 turns it off.
+#[doc(hidden)]
+pub fn inject_fault_after(n: u64) {
+    FAULT_IN.with(|c| c.set(n));
+}
+
+fn fault() -> Result<()> {
+    FAULT_IN.with(|c| match c.get() {
+        0 => Ok(()),
+        1 => {
+            c.set(0);
+            bail!("injected crash")
+        }
+        n => {
+            c.set(n - 1);
+            Ok(())
+        }
+    })
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -557,13 +586,26 @@ impl KdbxBridge {
                 shadows.clear();
             }
             let snaps = snapshot(db);
+            // Items whose file content is what an interrupted round meant to write: that
+            // write happened, so it's what the file last had from us.
+            for (k, v) in self.store.kv_scan(PENDING, "")? {
+                let Stored::V1(p) = postcard::from_bytes(&v).context("unreadable kdbx shadow")?;
+                let id: DocId = k.parse()?;
+                if let Some(snap) = snaps.iter().find(|s| s.id == id)
+                    && Self::shadow_of(&key, snap, &p.history) == p
+                {
+                    shadows.insert(id, p);
+                }
+            }
             let in_file: BTreeSet<DocId> = snaps.iter().map(|s| s.id).collect();
             for snap in &snaps {
+                fault()?;
                 if self.import_item(&key, snap, shadows.get(&snap.id))? {
                     report.imported_items += 1;
                 }
             }
             let deleted: BTreeSet<DocId> = db.deleted_objects.keys().map(|u| DocId(*u.as_bytes())).collect();
+            fault()?;
             self.apply_removals(&key, &shadows, &in_file, &deleted, &mut report)?;
             shadows.retain(|id, _| in_file.contains(id));
             self.seen(hash)?;
@@ -574,26 +616,43 @@ impl KdbxBridge {
         let before = db.clone();
         let mut history_map: HashMap<DocId, BTreeMap<String, String>> = HashMap::new();
         self.export(&mut db, &mut history_map)?;
-        if db != before || !self.path.exists() {
-            let hash = self.save(&db, Some(stamp))?;
-            self.seen(&hash)?;
-            report.file_written = true;
-        }
-
         // ---- shadows reflect the file as written ----
         let snaps = snapshot(&db);
         let live: BTreeSet<DocId> = snaps.iter().map(|s| s.id).collect();
+        let mut new_shadows = Vec::new();
         for snap in &snaps {
             let empty = BTreeMap::new();
             let s = Self::shadow_of(&key, snap, history_map.get(&snap.id).unwrap_or(&empty));
             if shadows.get(&snap.id) != Some(&s) {
-                self.store.kv_put(SHADOW, &snap.id.to_hex(), &postcard::to_stdvec(&Stored::V1(s.clone()))?)?;
+                new_shadows.push((snap.id.to_hex(), postcard::to_stdvec(&Stored::V1(s))?));
             }
         }
+        let mut writes: Vec<KvWrite> = new_shadows
+            .iter()
+            .map(|(k, v)| KvWrite { table: SHADOW, key: k.clone(), value: Some(v.clone()) })
+            .collect();
         for id in shadows.keys().filter(|id| !live.contains(id)) {
-            self.store.kv_delete(SHADOW, &id.to_hex())?;
+            writes.push(KvWrite { table: SHADOW, key: id.to_hex(), value: None });
         }
-        self.store.kv_put(FILE, "root", db.root().id().uuid().as_bytes())?;
+        writes.push(KvWrite { table: FILE, key: "root".into(), value: Some(db.root().id().uuid().as_bytes().to_vec()) });
+        for (k, _) in self.store.kv_scan(PENDING, "")? {
+            writes.push(KvWrite { table: PENDING, key: k, value: None });
+        }
+        if db != before || !self.path.exists() {
+            fault()?;
+            let pending: Vec<KvWrite> =
+                new_shadows.iter().map(|(k, v)| KvWrite { table: PENDING, key: k.clone(), value: Some(v.clone()) }).collect();
+            self.store.kv_write(&pending)?;
+            writes.extend(pending.into_iter().map(|w| KvWrite { value: None, ..w }));
+            fault()?;
+            let hash = self.save(&db, Some(stamp))?;
+            fault()?;
+            self.store.kv_write(&writes)?;
+            self.seen(&hash)?;
+            report.file_written = true;
+        } else {
+            self.store.kv_write(&writes)?;
+        }
         if report != Report::default() {
             info!(?report, "kdbx file reconciled");
         }

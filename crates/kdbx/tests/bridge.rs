@@ -5,7 +5,7 @@ use irohmerge_core::model::passwords::{self, ItemKind, Passwords, PlainValue};
 use irohmerge_core::store::{Origin, Store};
 use irohmerge_core::vault::Vault;
 use irohmerge_core::{Collection, DocId};
-use irohmerge_kdbx::{KdbxBridge, PASSWORD_SECRET};
+use irohmerge_kdbx::{KdbxBridge, PASSWORD_SECRET, inject_fault_after};
 use keepass::config::KdfConfig;
 use keepass::db::{EntryId, GroupId, Value};
 use keepass::{Database, DatabaseKey};
@@ -479,4 +479,36 @@ fn an_older_copy_with_a_clock_ahead_destroys_nothing() {
     std::fs::write(&d.path, &copy).unwrap();
     d.bridge.reconcile().unwrap();
     assert!(history_passwords(&d, &id).contains(&"from the app".to_owned()), "{:?}", history_passwords(&d, &id));
+}
+
+/// Stopping right after the file is written (before that's recorded) doesn't make the next
+/// round take our own write for an edit, which would undo a change made since.
+#[test]
+fn a_crash_after_writing_undoes_nothing() {
+    let d = dev();
+    let mut db = cheap_db();
+    let eid = EntryId::new();
+    db.root_mut().add_entry_with_id(eid).unwrap().set_protected("Password", "v1");
+    save(&db, &d.path);
+    d.bridge.reconcile().unwrap();
+    let id = DocId(*eid.uuid().as_bytes());
+    let set = |v: &str| {
+        d.pw.set_fields(&id, &BTreeMap::from([(passwords::FIELD_PASSWORD.to_owned(), Some(PlainValue::text(v, true)))]), REMOTE)
+            .unwrap()
+    };
+    set("v2");
+    // Find the step right after the file is written.
+    for n in 1.. {
+        inject_fault_after(n);
+        let r = d.bridge.reconcile();
+        inject_fault_after(0);
+        if r.is_err() && open(&d.path).entry(eid).unwrap().get_password() == Some("v2") {
+            break;
+        }
+        assert!(r.is_err(), "no step after the write");
+    }
+    set("v3");
+    d.bridge.reconcile().unwrap();
+    assert_eq!(field(&d, &id, passwords::FIELD_PASSWORD).as_deref(), Some("v3"));
+    assert_eq!(open(&d.path).entry(eid).unwrap().get_password(), Some("v3"));
 }
