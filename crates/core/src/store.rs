@@ -38,6 +38,15 @@ pub struct DocEvent {
 
 type CacheKey = (Collection, DocId);
 
+/// A key/value write, to be committed together with a document change (see
+/// [`Store::update_with_kv`]). `None` deletes the key.
+#[derive(Debug, Clone)]
+pub struct KvWrite {
+    pub table: &'static str,
+    pub key: String,
+    pub value: Option<Vec<u8>>,
+}
+
 pub struct Store {
     db: redb::Database,
     cache: Mutex<HashMap<CacheKey, AutoCommit>>,
@@ -142,12 +151,22 @@ impl Store {
         Ok(cache.get_mut(&key))
     }
 
-    fn persist(&self, c: Collection, id: &DocId, doc: &mut AutoCommit) -> Result<()> {
-        let bytes = doc.save();
+    /// Save the document (if given) and the key/value writes in one transaction.
+    fn persist(&self, doc: Option<(Collection, &DocId, &mut AutoCommit)>, kv: &[KvWrite]) -> Result<()> {
         let tx = self.db.begin_write()?;
-        {
+        if let Some((c, id, doc)) = doc {
+            let bytes = doc.save();
             let mut table = tx.open_table(DOCS)?;
             table.insert(doc_key(c, id).as_str(), bytes.as_slice())?;
+        }
+        {
+            let mut t = tx.open_table(KV)?;
+            for w in kv {
+                match &w.value {
+                    Some(v) => t.insert((w.table, w.key.as_str()), v.as_slice())?,
+                    None => t.remove((w.table, w.key.as_str()))?,
+                };
+            }
         }
         tx.commit()?;
         Ok(())
@@ -168,6 +187,20 @@ impl Store {
         origin: Origin,
         f: impl FnOnce(&mut AutoCommit) -> Result<R>,
     ) -> Result<R> {
+        self.update_with_kv(c, id, origin, |d| Ok((f(d)?, vec![])))
+    }
+
+    /// Like [`update`](Self::update), and also apply key/value writes in the same
+    /// transaction: after a crash, either both the change and the writes are on disk or
+    /// neither. E.g. an adapter's record of what it imported, which must never disagree
+    /// with the document (the import would be applied a second time).
+    pub fn update_with_kv<R>(
+        &self,
+        c: Collection,
+        id: &DocId,
+        origin: Origin,
+        f: impl FnOnce(&mut AutoCommit) -> Result<(R, Vec<KvWrite>)>,
+    ) -> Result<R> {
         let changed;
         let r;
         {
@@ -176,21 +209,30 @@ impl Store {
                 .load_into_cache(&mut cache, c, id, true)?
                 .expect("create=true always yields a document");
             let before = doc.get_heads();
-            r = f(doc);
+            let result = f(doc);
             // Commit whatever the closure did, even on error, so the cache never holds a
             // pending transaction; but only persist on success.
             doc.commit();
             changed = doc.get_heads() != before;
-            if r.is_err() {
-                // Drop the cached copy so it gets reloaded from disk, discarding the
-                // partial change.
-                cache.remove(&(c, *id));
-                return r;
-            }
-            if changed && let Err(e) = self.persist(c, id, doc) {
-                // Same for a change that couldn't be saved: memory must match the disk.
-                cache.remove(&(c, *id));
-                return Err(e);
+            let kv = match result {
+                Ok((value, kv)) => {
+                    r = value;
+                    kv
+                }
+                Err(e) => {
+                    // Drop the cached copy so it gets reloaded from disk, discarding the
+                    // partial change.
+                    cache.remove(&(c, *id));
+                    return Err(e);
+                }
+            };
+            if changed || !kv.is_empty() {
+                let doc = changed.then_some((c, id, &mut *doc));
+                if let Err(e) = self.persist(doc, &kv) {
+                    // Same for a change that couldn't be saved: memory must match the disk.
+                    cache.remove(&(c, *id));
+                    return Err(e);
+                }
             }
         }
         if changed {
@@ -201,7 +243,7 @@ impl Store {
                 origin,
             });
         }
-        r
+        Ok(r)
     }
 
     /// Ensure a document exists, creating it from a deterministic "skeleton" if needed.
@@ -276,6 +318,11 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Apply several key/value writes in one transaction.
+    pub fn kv_write(&self, writes: &[KvWrite]) -> Result<()> {
+        self.persist(None, writes)
     }
 
     /// All entries of a key/value table whose key starts with `prefix`.

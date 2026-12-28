@@ -71,9 +71,41 @@ pub struct UnknownCollection(pub String);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct DocId(pub [u8; 16]);
 
+thread_local! {
+    static SEEDED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// For tests: make random ids (and actors) on this thread come from a seeded sequence,
+/// so a randomized test can be replayed exactly. `None` goes back to real randomness.
+#[doc(hidden)]
+pub fn seed_random_ids(seed: Option<u64>) {
+    SEEDED.with(|s| s.set(seed));
+}
+
+/// 16 random bytes (seeded on this thread by [`seed_random_ids`]).
+pub fn random_bytes() -> [u8; 16] {
+    SEEDED.with(|s| match s.get() {
+        None => rand::random(),
+        Some(state) => {
+            let mut out = [0u8; 16];
+            let mut st = state;
+            for chunk in out.chunks_mut(8) {
+                // splitmix64
+                st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = st;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                chunk.copy_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+            }
+            s.set(Some(st));
+            out
+        }
+    })
+}
+
 impl DocId {
     pub fn random() -> Self {
-        DocId(rand::random())
+        DocId(random_bytes())
     }
 
     /// A deterministic id derived from a namespace and a name, so that two devices creating

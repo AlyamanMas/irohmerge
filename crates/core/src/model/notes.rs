@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail};
 use automerge::{AutoCommit, ChangeHash, ObjId, ObjType, ROOT, ReadDoc, ScalarValue, Value, transaction::Transactable};
 
 use crate::ids::{Collection, DocId};
-use crate::store::{Origin, Store};
+use crate::store::{KvWrite, Origin, Store};
 
 const C: Collection = Collection::Notes;
 
@@ -201,18 +201,31 @@ impl Notes {
     }
 
     pub fn create(&self, path: &str, content: &str, origin: Origin) -> Result<DocId> {
+        self.create_with_kv(path, content, origin, |_, _| vec![])
+    }
+
+    /// Create a note, and commit `kv(id, heads)` together with it (see
+    /// [`Store::update_with_kv`]).
+    pub fn create_with_kv(
+        &self,
+        path: &str,
+        content: &str,
+        origin: Origin,
+        kv: impl FnOnce(&DocId, &[ChangeHash]) -> Vec<KvWrite>,
+    ) -> Result<DocId> {
         validate_path(path)?;
         let id = DocId::random();
         self.store.ensure(C, &id, origin, |d| {
             d.put_object(ROOT, "content", ObjType::Text)?;
             Ok(())
         })?;
-        self.store.update(C, &id, origin, |d| {
+        self.store.update_with_kv(C, &id, origin, |d| {
             d.put(ROOT, "path", path)?;
             let t = content_obj(d)?.context("missing content")?;
             update_text_by_lines(d, &t, content)?;
             d.put(ROOT, "modified", now_ms())?;
-            Ok(())
+            d.commit();
+            Ok(((), kv(&id, &d.get_heads())))
         })?;
         Ok(id)
     }
@@ -244,14 +257,30 @@ impl Notes {
     /// other devices changed the note in the meantime, both edits are kept instead of the
     /// external copy overwriting theirs.
     pub fn edit_from(&self, id: &DocId, base: &[ChangeHash], content: &str, origin: Origin) -> Result<()> {
-        self.store.update(C, id, origin, |d| {
+        self.edit_from_with_kv(id, base, content, false, origin, |_| vec![])
+    }
+
+    /// [`edit_from`](Self::edit_from), also clearing a deletion if `undelete`, and
+    /// committing `kv(version)` in the same transaction. `version` is the version the
+    /// edited copy now corresponds to: `base` plus the edit (without changes merged from
+    /// elsewhere), so a later edit of the same copy is computed from it.
+    pub fn edit_from_with_kv(
+        &self,
+        id: &DocId,
+        base: &[ChangeHash],
+        content: &str,
+        undelete: bool,
+        origin: Origin,
+        kv: impl FnOnce(&[ChangeHash]) -> Vec<KvWrite>,
+    ) -> Result<()> {
+        self.store.update_with_kv(C, id, origin, |d| {
             let mut fork = match d.fork_at(base) {
                 Ok(f) if !base.is_empty() => f,
                 // Unknown base (e.g. it was never recorded): fall back to the current state.
                 _ => d.fork(),
             }
             // A fresh actor: the fork must not reuse sequence numbers of this device's actor.
-            .with_actor(automerge::ActorId::random());
+            .with_actor(automerge::ActorId::from(crate::ids::random_bytes()));
             let t = match content_obj(&fork)? {
                 Some(t) => t,
                 None => fork.put_object(ROOT, "content", ObjType::Text)?,
@@ -261,8 +290,13 @@ impl Notes {
                 fork.put(ROOT, "modified", now_ms())?;
             }
             fork.commit();
+            let version = fork.get_heads();
             d.merge(&mut fork)?;
-            Ok(())
+            if undelete && matches!(d.get(ROOT, "deleted")?, Some((Value::Scalar(s), _)) if *s == ScalarValue::Boolean(true)) {
+                d.put(ROOT, "deleted", false)?;
+                d.put(ROOT, "modified", now_ms())?;
+            }
+            Ok(((), kv(&version)))
         })
     }
 
