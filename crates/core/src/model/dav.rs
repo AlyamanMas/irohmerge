@@ -266,12 +266,49 @@ struct RawItem {
     deleted: bool,
 }
 
+/// Whether an item is deleted. An item stays live while its "alive" set holds a mark: every
+/// write replaces the marks it sees with a new one, a deletion removes the marks it sees.
+/// So an edit made while the item is deleted on another device wins (the deletion didn't
+/// see its mark) instead of being hidden for good. Items not written since keep the flag.
+fn item_deleted(d: &AutoCommit) -> Result<bool> {
+    match get_map(d, &ROOT, "alive")? {
+        Some(m) => Ok(d.keys(&m).next().is_none()),
+        None => is_true(d, &ROOT, "deleted"),
+    }
+}
+
+fn mark_alive(d: &mut AutoCommit) -> Result<()> {
+    let m = match get_map(d, &ROOT, "alive")? {
+        Some(m) => m,
+        None => d.put_object(ROOT, "alive", ObjType::Map)?,
+    };
+    for k in d.keys(&m).collect::<Vec<_>>() {
+        d.delete(&m, k.as_str())?;
+    }
+    d.put(&m, data_encoding::HEXLOWER.encode(&crate::ids::random_bytes()[..8]).as_str(), true)?;
+    if is_true(d, &ROOT, "deleted")? {
+        // (For devices that only know the flag.)
+        d.put(ROOT, "deleted", false)?;
+    }
+    Ok(())
+}
+
+fn mark_deleted(d: &mut AutoCommit) -> Result<()> {
+    if let Some(m) = get_map(d, &ROOT, "alive")? {
+        for k in d.keys(&m).collect::<Vec<_>>() {
+            d.delete(&m, k.as_str())?;
+        }
+    }
+    d.put(ROOT, "deleted", true)?;
+    Ok(())
+}
+
 fn read_raw(d: &AutoCommit) -> Result<RawItem> {
     Ok(RawItem {
         book: get_str(d, &ROOT, "book")?.unwrap_or_default(),
         href: get_str(d, &ROOT, "href")?.unwrap_or_default(),
         uid: get_str(d, &ROOT, "uid")?.unwrap_or_default(),
-        deleted: is_true(d, &ROOT, "deleted")?,
+        deleted: item_deleted(d)?,
     })
 }
 
@@ -446,7 +483,7 @@ impl Dav {
         Ok(self
             .store
             .read(kind.collection(), id, |d| -> Result<Option<(String, String)>> {
-                if is_true(d, &ROOT, "deleted")? {
+                if item_deleted(d)? {
                     return Ok(None);
                 }
                 let Some(root) = get_map(d, &ROOT, "root")? else { return Ok(None) };
@@ -522,9 +559,7 @@ impl Dav {
         })?;
         self.store.update(kind.collection(), &id, origin, |d| {
             put_str_if_changed(d, &ROOT, "href", href)?;
-            if is_true(d, &ROOT, "deleted")? {
-                d.put(ROOT, "deleted", false)?;
-            }
+            mark_alive(d)?;
             match base.filter(|b| !b.is_empty()).map(|b| d.fork_at(b)) {
                 // Apply the new version relative to the one the client started from, so
                 // properties changed elsewhere in the meantime aren't reverted.
@@ -598,10 +633,7 @@ impl Dav {
             && item.etag != m.trim_matches('"') {
                 bail!(DavError::PreconditionFailed);
             }
-        self.store.update(kind.collection(), &item.id, origin, |d| {
-            d.put(ROOT, "deleted", true)?;
-            Ok(())
-        })
+        self.store.update(kind.collection(), &item.id, origin, |d| mark_deleted(d))
     }
 
     /// A tag that changes whenever anything in the book changes (CalDAV `getctag`, also
@@ -703,6 +735,30 @@ mod tests {
         dav.put(k, DEFAULT_BOOK, "e1.ics", EV, None, true, Origin::Local("t")).unwrap();
         assert!(dav.put(k, DEFAULT_BOOK, "../x.ics", EV, None, false, Origin::Local("t")).is_err());
         assert!(dav.put(k, DEFAULT_BOOK, "x.ics", "BEGIN:VCARD\r\nEND:VCARD\r\n", None, false, Origin::Local("t")).is_err());
+    }
+
+    #[test]
+    fn an_edit_made_while_deleted_elsewhere_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sa, a) = setup(&dir, "a");
+        let (sb, b) = setup(&dir, "b");
+        let k = DavKind::Contacts;
+        let card = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Ann\r\nTEL:1\r\nEND:VCARD\r\n";
+        a.put(k, DEFAULT_BOOK, "c1.vcf", card, None, false, Origin::Local("t")).unwrap();
+        merge(&sa, &sb, k.collection());
+        // Deleted on a, given a new number on b, before they meet.
+        a.delete_item(k, DEFAULT_BOOK, "c1.vcf", None, Origin::Local("t")).unwrap();
+        b.put(k, DEFAULT_BOOK, "c1.vcf", &card.replace("TEL:1", "TEL:2"), None, false, Origin::Local("t")).unwrap();
+        merge(&sa, &sb, k.collection());
+        merge(&sb, &sa, k.collection());
+        for d in [&a, &b] {
+            let (data, _) = d.get(k, DEFAULT_BOOK, "c1.vcf").unwrap().expect("the edit is kept");
+            assert!(data.contains("TEL:2"), "{data}");
+        }
+        // A deletion that saw the edit deletes.
+        b.delete_item(k, DEFAULT_BOOK, "c1.vcf", None, Origin::Local("t")).unwrap();
+        merge(&sb, &sa, k.collection());
+        assert!(a.get(k, DEFAULT_BOOK, "c1.vcf").unwrap().is_none());
     }
 
     #[test]
