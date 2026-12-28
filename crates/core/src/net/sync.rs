@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use anyhow::{Result, bail};
@@ -51,6 +52,20 @@ pub struct SyncContext {
     /// unlocked). `Group` is implied.
     pub collections: watch::Receiver<BTreeSet<Collection>>,
     pub group_secret: crate::crypto::SecretKey32,
+    /// Bumped when this device joins another group; `generation` is its value when the
+    /// session started. A session of a group the device has left must not change anything
+    /// any more (it would bring back the old group's members, or its data).
+    pub group_generation: Arc<AtomicU64>,
+    pub generation: u64,
+}
+
+impl SyncContext {
+    fn check_group(&self) -> Result<()> {
+        if self.group_generation.load(Ordering::SeqCst) != self.generation {
+            bail!("this device joined another group");
+        }
+        Ok(())
+    }
 }
 
 /// Information about a running session, published for status displays.
@@ -273,6 +288,7 @@ impl Session {
     }
 
     fn handle(&mut self, m: Msg) -> Result<()> {
+        self.ctx.check_group()?;
         trace!(peer = %self.peer.fmt_short(), "<- {}", msg_name(&m));
         match m {
             Msg::Hello { .. } => bail!("unexpected second Hello"),
@@ -424,6 +440,7 @@ impl Session {
     }
 
     fn on_event(&mut self, ev: DocEvent) -> Result<()> {
+        self.ctx.check_group()?;
         if !self.active.contains(&ev.collection) {
             return Ok(());
         }

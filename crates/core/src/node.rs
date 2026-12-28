@@ -212,6 +212,8 @@ struct Inner {
     enabled: Mutex<BTreeSet<Collection>>,
     collections_tx: watch::Sender<BTreeSet<Collection>>,
     group_secret: RwLock<SecretKey32>,
+    /// Bumped when joining another group (see `SyncContext::group_generation`).
+    group_generation: Arc<AtomicU64>,
     sessions: Mutex<HashMap<DeviceId, SessionEntry>>,
     dialing: Mutex<HashSet<DeviceId>>,
     backoff: Mutex<HashMap<DeviceId, (Instant, u32)>>,
@@ -315,6 +317,7 @@ impl Node {
             enabled: Mutex::new(enabled),
             collections_tx,
             group_secret: RwLock::new(group_secret),
+            group_generation: Arc::new(AtomicU64::new(0)),
             sessions: Mutex::new(HashMap::new()),
             dialing: Mutex::new(HashSet::new()),
             backoff: Mutex::new(HashMap::new()),
@@ -508,6 +511,8 @@ impl Node {
         conn.close(0u32.into(), b"paired");
 
         let secret = SecretKey32(grant.group_secret);
+        // Sessions with the old group stop changing anything from here on.
+        self.inner.group_generation.fetch_add(1, Ordering::SeqCst);
         self.inner.store.kv_put(NODE_TABLE, GROUP_SECRET, secret.as_bytes())?;
         *self.inner.group_secret.write().unwrap() = secret;
         // Sessions with our old group can't continue with the new secret.
@@ -516,8 +521,19 @@ impl Node {
         }
         // Forget the old group's members (and whether this device was removed from it), so
         // they aren't merged into the new group's list.
-        self.inner.store.purge_local(Collection::Group, &group::group_doc())?;
-        group::add_member(&self.inner.store, &me, &self.inner.cfg.device_name, ORIGIN)?;
+        // (A session of the old group may have been applying a change just as it was told
+        // to stop: then do it again.)
+        for attempt in 0.. {
+            self.inner.store.purge_local(Collection::Group, &group::group_doc())?;
+            match group::add_member(&self.inner.store, &me, &self.inner.cfg.device_name, ORIGIN) {
+                Ok(()) => break,
+                Err(e) if attempt < 5 => {
+                    debug!("joining: {e:#}; again");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
         group::add_member(&self.inner.store, &code.inviter, &grant.inviter_name, ORIGIN)?;
         for (id, name) in &grant.members {
             if *id != me {
@@ -808,6 +824,8 @@ impl Inner {
             device_name: self.cfg.device_name.clone(),
             collections: self.collections_tx.subscribe(),
             group_secret: self.group_secret.read().unwrap().clone(),
+            group_generation: self.group_generation.clone(),
+            generation: self.group_generation.load(Ordering::SeqCst),
         }
     }
 
