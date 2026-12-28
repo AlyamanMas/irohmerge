@@ -87,6 +87,18 @@ pub fn default_files_dir() -> Option<PathBuf> {
     Some(downloads.join("irohmerge"))
 }
 
+/// A device name as shown to other devices: trimmed, not empty, not overly long.
+pub fn device_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("the device name can't be empty");
+    }
+    if name.chars().count() > 64 {
+        bail!("the device name is too long (at most 64 characters)");
+    }
+    Ok(name.to_owned())
+}
+
 fn nonempty(s: &Option<String>) -> Option<&str> {
     s.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
@@ -163,7 +175,7 @@ impl Settings {
 
     /// The app configuration (for the apps, which keep settings as JSON).
     pub fn to_config(&self, data_dir: &Path) -> Result<AppConfig> {
-        let mut c = AppConfig::new(data_dir, self.device_name.clone());
+        let mut c = AppConfig::new(data_dir, device_name(&self.device_name)?);
         c.relay = self.relay()?;
         c.mdns = self.mdns;
         c.port = (self.port != 0).then_some(self.port);
@@ -267,6 +279,11 @@ mod tests {
         assert_eq!(store.load().unwrap(), s);
         let c = store.config().unwrap();
         assert_eq!(c.relay, RelayConfig::Custom(vec!["https://relay.example.org".into()]));
+
+        s.device_name = "  ".into();
+        assert!(store.save(&s).is_err());
+        s.device_name = " phone ".into();
+        assert_eq!(s.to_config(dir.path()).unwrap().device_name, "phone");
 
         s.notes = false;
         s.notes_folder = Some("  ".into());

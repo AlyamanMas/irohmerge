@@ -260,7 +260,7 @@ impl Config {
     }
 
     pub fn to_app_config(&self) -> Result<irohmerge_app::AppConfig> {
-        let mut c = irohmerge_app::AppConfig::new(self.data_dir()?, self.device_name());
+        let mut c = irohmerge_app::AppConfig::new(self.data_dir()?, irohmerge_app::settings::device_name(&self.device_name())?);
         c.relay = self.network.relay.clone();
         c.mdns = self.network.mdns;
         c.port = self.network.port;
