@@ -187,7 +187,10 @@ for step in range(steps):
             removed.update(of_entry.get(u, set()))
             log(name, 'empty', u[:8])
         elif r < 0.71:
-            if len(backups[name]) >= 2:
+            # Only once the bridge has seen the current file (otherwise this just overwrites
+            # an edit nobody could have synced).
+            if len(backups[name]) >= 2 and name in procs:
+                time.sleep(3)
                 b = rng.choice(backups[name][:-1])
                 with open(d(name, 'Passwords.kdbx'), 'wb') as f:
                     f.write(b)
