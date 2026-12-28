@@ -659,14 +659,20 @@ impl Files {
                 tx.send(&Msg::Failed { reason: "checksum mismatch".into() }).await?;
                 bail!("checksum mismatch");
             }
-            let dest = unique_path(&dir.join(&rel));
-            let saved = async {
-                if let Some(parent) = dest.parent() {
-                    tokio::fs::create_dir_all(parent).await?;
-                }
-                tokio::fs::rename(&part, &dest).await
-            }
-            .await;
+            // Choosing a free name and taking it is one step, so two files with the same
+            // name arriving at once (e.g. from two devices) can't overwrite each other.
+            static SAVING: Mutex<()> = Mutex::new(());
+            let (dest, saved) = {
+                let _guard = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+                let dest = unique_path(&dir.join(&rel));
+                let saved = (|| {
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::rename(&part, &dest)
+                })();
+                (dest, saved)
+            };
             if let Err(e) = saved {
                 // E.g. a file where a folder of the name should be, or a name Windows
                 // reserves. Retrying wouldn't help, so the sender is told to give up.
