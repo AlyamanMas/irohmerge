@@ -564,7 +564,7 @@ impl KdbxBridge {
                 }
             }
             let deleted: BTreeSet<DocId> = db.deleted_objects.keys().map(|u| DocId(*u.as_bytes())).collect();
-            self.apply_removals(&shadows, &in_file, &deleted, &mut report)?;
+            self.apply_removals(&key, &shadows, &in_file, &deleted, &mut report)?;
             shadows.retain(|id, _| in_file.contains(id));
             self.seen(hash)?;
         }
@@ -609,8 +609,12 @@ impl KdbxBridge {
     /// file records the deletion (KeePass lists permanently deleted items in the file, see
     /// `deleted`). An older copy of the file simply doesn't have items added since, some of
     /// which may be in the recycle bin by now; they stay there.
+    ///
+    /// Nor is an item that changed since the file last had it (e.g. a new password set on
+    /// another device): what was thrown away is an older version than the current one.
     fn apply_removals(
         &self,
+        key: &SecretKey32,
         shadows: &HashMap<DocId, Shadow>,
         in_file: &BTreeSet<DocId>,
         deleted: &BTreeSet<DocId>,
@@ -631,9 +635,16 @@ impl KdbxBridge {
             false
         };
         for id in &gone {
-            let live = self.pw.read(id)?.is_some_and(|i| !i.deleted);
+            let current = self.pw.read(id)?.filter(|i| !i.deleted);
+            let live = current.is_some();
+            let changed_since = current.is_some_and(|i| {
+                let now: BTreeMap<String, [u8; 32]> = i.fields.iter().map(|(k, v)| (k.clone(), Self::mac(key, v))).collect();
+                now != shadows[id].fields
+            });
             if in_bin(id) && !deleted.contains(id) {
                 debug!(%id, "item missing from the kdbx recycle bin without being deleted there; keeping it");
+            } else if in_bin(id) && changed_since {
+                debug!(%id, "item removed from the kdbx recycle bin, but it changed since; keeping it there");
             } else if in_bin(id) {
                 debug!(%id, "item removed from the kdbx recycle bin");
                 self.pw.delete_permanently(id, ORIGIN)?;
@@ -682,14 +693,22 @@ impl KdbxBridge {
                     &MetaUpdate { parent: Some(snap.parent), times: Some(snap.times.clone()), icon: Some(snap.icon) },
                     ORIGIN,
                 )?;
-                for h in &snap.history {
-                    self.pw.add_history(&snap.id, &h.file_id, h.time, &h.fields, ORIGIN)?;
-                }
+                self.import_history(snap, None)?;
                 changed = true;
             }
             (None, Some(cur)) => {
                 // Known to the CRDT but never synced with this file (e.g. the same database
-                // bridged on another device). The CRDT is authoritative; only fill gaps.
+                // bridged on another device, or this device's earlier rounds were cut short).
+                // The CRDT is authoritative, but the file's version mustn't be lost: if its
+                // values differ, it's kept in the history.
+                let differs = snap.fields.iter().any(|(k, v)| cur.fields.get(k).is_some_and(|c| c != v));
+                let known = cur.history.iter().any(|h| h.fields == snap.fields);
+                if differs && !known {
+                    debug!(id = %snap.id, "keeping the file's version in the history");
+                    let hid = format!("kept-{}", &DocId::random().to_hex()[..16]);
+                    self.pw.add_history(&snap.id, &hid, snap.times.modified, &snap.fields, ORIGIN)?;
+                    changed = true;
+                }
                 let missing: BTreeMap<_, _> = snap
                     .fields
                     .iter()
@@ -700,12 +719,7 @@ impl KdbxBridge {
                     self.pw.set_fields(&snap.id, &missing, ORIGIN)?;
                     changed = true;
                 }
-                for h in &snap.history {
-                    if !cur.history.iter().any(|x| x.id == h.file_id) {
-                        self.pw.add_history(&snap.id, &h.file_id, h.time, &h.fields, ORIGIN)?;
-                        changed = true;
-                    }
-                }
+                changed |= self.import_history(snap, None)?;
             }
             (Some(sh), _) => {
                 let mut updates: BTreeMap<String, Option<PlainValue>> = BTreeMap::new();
@@ -737,14 +751,19 @@ impl KdbxBridge {
                 if !updates.is_empty()
                     && let Some(cur) = current.as_ref().filter(|c| !c.deleted)
                 {
-                    // The version being replaced must stay recoverable when it isn't what the
-                    // file had before: either the file is older than what was synced (an older
-                    // copy put back), or the values changed on another device in the meantime
-                    // (edited on both sides). Otherwise its values would be shredded.
+                    // The version being replaced must stay recoverable, or its values would be
+                    // shredded. KeePassXC keeps the previous version in the entry's history
+                    // when you edit it; if the file doesn't have it there, keep it ourselves.
+                    // That covers an older copy of the file put back, values changed on another
+                    // device meanwhile (edited on both sides), and apps that keep no history,
+                    // without relying on timestamps (clocks of devices differ).
+                    let in_file_history = updates.keys().all(|k| match cur.fields.get(k) {
+                        Some(v) => snap.history.iter().any(|h| h.fields.get(k) == Some(v)),
+                        None => true,
+                    });
                     let older = snap.times.modified < sh.times.1;
-                    let changed_elsewhere = updates.keys().any(|k| cur.fields.get(k).map(|v| Self::mac(key, v)) != sh.fields.get(k).copied());
-                    if older || changed_elsewhere {
-                        debug!(id = %snap.id, older, changed_elsewhere, "keeping the replaced version in the history");
+                    if older || !in_file_history {
+                        debug!(id = %snap.id, older, in_file_history, "keeping the replaced version in the history");
                         let hid = format!("kept-{}", &DocId::random().to_hex()[..16]);
                         let time = if cur.times.modified > 0 { cur.times.modified } else { snap.times.modified };
                         self.pw.add_history(&snap.id, &hid, time, &cur.fields, ORIGIN)?;
@@ -776,12 +795,7 @@ impl KdbxBridge {
                     self.pw.set_meta(&snap.id, &meta, ORIGIN)?;
                     changed = true;
                 }
-                for h in &snap.history {
-                    if !sh.history.contains_key(&h.file_id) {
-                        self.pw.add_history(&snap.id, &h.file_id, h.time, &h.fields, ORIGIN)?;
-                        changed = true;
-                    }
-                }
+                changed |= self.import_history(snap, Some(sh))?;
                 let file_ids: BTreeSet<&String> = snap.history.iter().map(|h| &h.file_id).collect();
                 // A history entry missing from the file was deleted there (KeePassXC's
                 // history tab), unless the file is an older copy, which lacks what was added
@@ -804,6 +818,36 @@ impl KdbxBridge {
                     changed = true;
                 }
             }
+        }
+        Ok(changed)
+    }
+
+    /// Add the file's history entries that the item doesn't have. They're compared by value:
+    /// an entry's id comes from its time, which has whole seconds, so two versions saved
+    /// within the same second share one (and one of them would be dropped). One synced
+    /// before (in `shadow`) whose item entry is gone was deleted elsewhere; the export
+    /// removes it from the file.
+    fn import_history(&self, snap: &Snap, shadow: Option<&Shadow>) -> Result<bool> {
+        let have = self.pw.read(&snap.id)?.map(|i| i.history).unwrap_or_default();
+        let mut ids: BTreeSet<String> = have.iter().map(|h| h.id.clone()).collect();
+        let mut changed = false;
+        for h in &snap.history {
+            if have.iter().any(|x| x.fields == h.fields) {
+                continue;
+            }
+            if let Some(cid) = shadow.and_then(|s| s.history.get(&h.file_id))
+                && !ids.contains(cid)
+            {
+                continue;
+            }
+            let id = if ids.contains(&h.file_id) {
+                format!("{}-{}", h.file_id, &DocId::random().to_hex()[..8])
+            } else {
+                h.file_id.clone()
+            };
+            self.pw.add_history(&snap.id, &id, h.time, &h.fields, ORIGIN)?;
+            ids.insert(id);
+            changed = true;
         }
         Ok(changed)
     }
@@ -1025,12 +1069,15 @@ impl KdbxBridge {
             map.insert(fid.clone(), h.id.clone());
             wanted_hist.push((fid, he));
         }
-        let current_ids: BTreeSet<String> = base
+        // As lists: two entries can share an id (same time).
+        let mut current_ids: Vec<String> = base
             .history
             .as_ref()
             .map(|h| h.get_entries().iter().map(|x| history_file_id(&uuid, to_ms(x.times.last_modification))).collect())
             .unwrap_or_default();
-        let wanted_ids: BTreeSet<String> = wanted_hist.iter().map(|(f, _)| f.clone()).collect();
+        let mut wanted_ids: Vec<String> = wanted_hist.iter().map(|(f, _)| f.clone()).collect();
+        current_ids.sort();
+        wanted_ids.sort();
         if current_ids != wanted_ids {
             let mut history = History::default();
             // add_entry prepends, so add oldest first to end up newest first.

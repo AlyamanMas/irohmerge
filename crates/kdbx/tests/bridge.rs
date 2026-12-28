@@ -423,3 +423,60 @@ fn replaced_values_stay_in_the_history() {
     assert!(history_passwords(&d, &id).contains(&"v3".to_owned()), "{:?}", history_passwords(&d, &id));
     assert_eq!(d.bridge.reconcile().unwrap(), Default::default());
 }
+
+/// Versions saved within the same second (KeePass times have whole seconds) all make it into
+/// the history.
+#[test]
+fn history_entries_from_the_same_second_are_all_kept() {
+    let d = dev();
+    let mut db = cheap_db();
+    let eid = EntryId::new();
+    {
+        let mut root = db.root_mut();
+        let mut e = root.add_entry_with_id(eid).unwrap();
+        e.set_unprotected("Title", "Bank");
+        e.set_protected("Password", "v1");
+        e.times.last_modification = Some(chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap().naive_utc());
+    }
+    save(&db, &d.path);
+    d.bridge.reconcile().unwrap();
+    let mut db = open(&d.path);
+    keepassxc_edit(&mut db, eid, "Password", "v2", 0);
+    keepassxc_edit(&mut db, eid, "Password", "v3", 0);
+    save(&db, &d.path);
+    d.bridge.reconcile().unwrap();
+    let id = DocId(*eid.uuid().as_bytes());
+    let mut h = history_passwords(&d, &id);
+    h.sort();
+    assert_eq!(h, ["v1", "v2"]);
+    assert_eq!(field(&d, &id, passwords::FIELD_PASSWORD).as_deref(), Some("v3"));
+}
+
+/// A value set in the app survives an older copy of the file put back, also when the
+/// copy's times are later (another device's clock was ahead): it's kept in the history.
+#[test]
+fn an_older_copy_with_a_clock_ahead_destroys_nothing() {
+    let d = dev();
+    let mut db = cheap_db();
+    let eid = EntryId::new();
+    let ahead = chrono::Utc::now().naive_utc() + chrono::Duration::hours(1);
+    {
+        let mut root = db.root_mut();
+        let mut e = root.add_entry_with_id(eid).unwrap();
+        e.set_unprotected("Title", "Bank");
+        e.set_protected("Password", "v1");
+        e.times.last_modification = Some(ahead);
+    }
+    let mut copy = Vec::new();
+    db.save(&mut copy, key()).unwrap();
+    save(&db, &d.path);
+    d.bridge.reconcile().unwrap();
+    let id = DocId(*eid.uuid().as_bytes());
+    d.pw.set_fields(&id, &BTreeMap::from([(passwords::FIELD_PASSWORD.to_owned(), Some(PlainValue::text("from the app", true)))]), REMOTE)
+        .unwrap();
+    d.bridge.reconcile().unwrap();
+    // The copy was never seen by the bridge (saved elsewhere), so it can't be recognized.
+    std::fs::write(&d.path, &copy).unwrap();
+    d.bridge.reconcile().unwrap();
+    assert!(history_passwords(&d, &id).contains(&"from the app".to_owned()), "{:?}", history_passwords(&d, &id));
+}
