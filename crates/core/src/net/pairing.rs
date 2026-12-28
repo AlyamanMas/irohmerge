@@ -211,7 +211,7 @@ fn grant_key(shared: &[u8], token: &[u8], exporter: &[u8; 32]) -> SecretKey32 {
 pub async fn serve(
     conn: &iroh::endpoint::Connection,
     invite: &Invite,
-    make_grant: impl FnOnce() -> GroupGrant,
+    make_grant: impl FnOnce() -> Result<GroupGrant>,
 ) -> Result<String> {
     let keys = channel::derive_session_keys(conn, &invite.code.token, LABEL, false)?;
     let exporter = channel::exporter(conn, LABEL)?;
@@ -225,7 +225,8 @@ pub async fn serve(
         .map_err(|_| anyhow::anyhow!("invalid ML-KEM encapsulation key"))?;
     let (ct, shared) = ek.encapsulate();
     let key = grant_key(shared.as_slice(), &invite.code.token, &exporter);
-    let grant = make_grant();
+    // Only now that the joiner proved it knows the token.
+    let grant = make_grant()?;
     let plain = Zeroizing::new(postcard::to_stdvec(&grant)?);
     let sealed = crypto::seal(&key, b"irohmerge v1 grant", &plain);
     tx.send(&PairMsg::Welcome { ciphertext: ct.to_vec(), sealed_grant: sealed }).await?;

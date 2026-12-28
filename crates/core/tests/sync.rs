@@ -57,9 +57,13 @@ async fn pair_sync_and_remove() {
         .unwrap();
 
     let invite = a.invite();
+    // Someone who knows the device but not the code's token can't pair, and doesn't use
+    // up the code.
+    let c = node(&dir, "gamma", &lookup).await;
+    let guess = irohmerge_core::net::pairing::PairingCode::new(a.device_id()).to_text();
+    assert!(c.join(&guess, false).await.is_err());
     assert_eq!(b.join(&invite.code, false).await.unwrap(), "alpha");
     // The code is single use.
-    let c = node(&dir, "gamma", &lookup).await;
     assert!(c.join(&invite.code, false).await.is_err());
 
     eventually("both connected", || connected(&a) == 1 && connected(&b) == 1).await;

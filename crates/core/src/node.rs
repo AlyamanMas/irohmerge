@@ -1052,33 +1052,46 @@ impl ProtocolHandler for PairHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let inner = &self.0;
         let peer = conn.remote_id();
-        // Invitations are single use: take it now so concurrent attempts can't reuse it.
-        let invite = inner.invite.lock().unwrap().take();
-        let Some(invite) = invite.filter(|i| i.is_valid()) else {
+        // The invitation is only used up by a joiner that knows its token (see below), so
+        // connections without it can't make pairing fail.
+        let invite = inner
+            .invite
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|i| i.is_valid())
+            .map(|i| pairing::Invite { code: i.code.clone(), expires: i.expires });
+        let Some(invite) = invite else {
             conn.close(1u32.into(), b"no pairing invitation");
             return Ok(());
         };
-        // A removed device never gets the group secret again. The code stays valid for
-        // the device it was meant for.
+        // A removed device never gets the group secret again.
         if group::member(&inner.store, &peer).ok().flatten().is_some_and(|m| m.removed) {
             info!(device = %format_device_id(&peer), "refusing to pair a removed device");
-            *inner.invite.lock().unwrap() = Some(invite);
             conn.close(1u32.into(), REMOVED_REASON);
             return Ok(());
         }
         let me = inner.me();
         let result = pairing::serve(&conn, &invite, || {
+            // Single use: the first joiner with the right token takes it.
+            {
+                let mut slot = inner.invite.lock().unwrap();
+                if slot.as_ref().is_none_or(|i| i.code != invite.code) {
+                    bail!("the pairing code was already used");
+                }
+                *slot = None;
+            }
             let members = group::members(&inner.store)
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|m| !m.removed && m.id != me && m.id != peer)
                 .map(|m| (m.id, m.name))
                 .collect();
-            GroupGrant {
+            Ok(GroupGrant {
                 group_secret: *inner.group_secret.read().unwrap().as_bytes(),
                 inviter_name: inner.cfg.device_name.clone(),
                 members,
-            }
+            })
         })
         .await;
         match result {
@@ -1092,7 +1105,7 @@ impl ProtocolHandler for PairHandler {
             }
             Err(e) => {
                 warn!(peer = %peer.fmt_short(), "pairing failed: {e:#}");
-                // Wrong token: the invitation stays consumed, the user creates a new one.
+                // A wrong token doesn't use up the invitation.
             }
         }
         Ok(())
