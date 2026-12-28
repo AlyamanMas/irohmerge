@@ -300,6 +300,20 @@ impl Notes {
         })
     }
 
+    /// The content as of version `heads` (None if the note or the version is unknown).
+    pub fn content_at(&self, id: &DocId, heads: &[ChangeHash]) -> Result<Option<String>> {
+        Ok(self
+            .store
+            .read(C, id, |d| -> Option<String> {
+                let f = d.fork_at(heads).ok()?;
+                Some(match content_obj(&f).ok()? {
+                    Some(t) => f.text(&t).ok()?,
+                    None => String::new(),
+                })
+            })?
+            .flatten())
+    }
+
     pub fn set_path(&self, id: &DocId, path: &str, origin: Origin) -> Result<()> {
         validate_path(path)?;
         self.store.update(C, id, origin, |d| {

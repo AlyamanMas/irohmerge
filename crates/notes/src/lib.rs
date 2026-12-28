@@ -209,6 +209,26 @@ fn file_paths(notes: &[Note]) -> HashMap<DocId, String> {
     out
 }
 
+/// Whether `file` contains the change from `before` to `after` (by lines): all lines it
+/// added, or if it added none, none of the lines it removed.
+fn shows_change(before: &str, after: &str, file: &str) -> bool {
+    fn counts(s: &str) -> HashMap<&str, i64> {
+        let mut m = HashMap::new();
+        for l in s.lines() {
+            *m.entry(l).or_insert(0) += 1;
+        }
+        m
+    }
+    let (b, a, f) = (counts(before), counts(after), counts(file));
+    let added: Vec<(&str, i64)> =
+        a.iter().filter_map(|(l, n)| (n > b.get(l).unwrap_or(&0)).then(|| (*l, n - b.get(l).unwrap_or(&0)))).collect();
+    if !added.is_empty() {
+        return added.iter().all(|(l, n)| f.get(l).unwrap_or(&0) >= n);
+    }
+    let removed: Vec<&str> = b.iter().filter(|(l, n)| *n > a.get(*l).unwrap_or(&0)).map(|(l, _)| *l).collect();
+    !removed.is_empty() && removed.iter().all(|l| f.get(l).unwrap_or(&0) < b.get(l).unwrap_or(&0))
+}
+
 fn hash(s: &str) -> [u8; 32] {
     *blake3::hash(s.as_bytes()).as_bytes()
 }
@@ -273,14 +293,39 @@ impl NotesFolder {
 
     /// Finish what a previous round started: a pending write or move whose file is there is
     /// adopted as the shadow; one that didn't happen is forgotten.
+    ///
+    /// If the file was edited since, it depends on whether our write happened first: the
+    /// edit then has to be applied relative to what we wrote, otherwise relative to what
+    /// was there before. Guessing "before" wrongly applies our own change a second time;
+    /// guessing "after" wrongly would undo changes from other devices. So "after" only
+    /// when the file shows our change: every line it added is there (or, if it only
+    /// removed lines, none of those is).
     fn resolve_pending(&self) -> Result<()> {
+        let shadows = self.shadows()?;
         for (k, v) in self.store.kv_scan(PENDING, "")? {
             let id: DocId = k.parse()?;
-            let s = decode_shadow(&v)?;
-            let done = std::fs::read_to_string(self.abs(&s.path)).is_ok_and(|c| hash(&c) == s.hash);
+            let pending = decode_shadow(&v)?;
+            let on_disk = std::fs::read_to_string(self.abs(&pending.path)).ok();
+            let done = match &on_disk {
+                Some(c) if hash(c) == pending.hash => true,
+                Some(c) => {
+                    let before = match shadows.get(&id) {
+                        Some(s) if hash(c) == s.hash => None, // the write didn't happen
+                        Some(s) if !s.heads.is_empty() => self.notes.content_at(&id, &change_hashes(&s.heads))?,
+                        Some(_) => None,
+                        None => Some(String::new()),
+                    };
+                    let written = self.notes.content_at(&id, &change_hashes(&pending.heads))?;
+                    match (before, written) {
+                        (Some(before), Some(written)) => shows_change(&before, &written, c),
+                        _ => false,
+                    }
+                }
+                None => false,
+            };
             if done {
-                debug!(path = %s.path, "finishing an interrupted write");
-                self.set_shadow(&id, Some(&s))?;
+                debug!(path = %pending.path, "finishing an interrupted write");
+                self.set_shadow(&id, Some(&pending))?;
             } else {
                 self.store.kv_delete(PENDING, &k)?;
             }
@@ -917,6 +962,29 @@ mod tests {
         contents.sort();
         assert_eq!(contents, ["one", "three", "two"]);
         assert_eq!(e.folder.reconcile().unwrap(), Report::default());
+    }
+
+    #[test]
+    fn a_crash_after_writing_then_a_local_edit_doesnt_duplicate_text() {
+        let e = env();
+        let id = e.notes.create("x.md", "a\n", REMOTE).unwrap();
+        e.folder.reconcile().unwrap();
+        e.notes.set_content(&id, "a\nb\n", REMOTE).unwrap();
+        inject_fault_after(4);
+        assert!(e.folder.reconcile().is_err());
+        inject_fault_after(0);
+        // Before the next round, the user edits the file we wrote.
+        std::fs::write(e.folder.abs("x.md"), "a\nb\nmine\n").unwrap();
+        e.folder.reconcile().unwrap();
+        assert_eq!(e.notes.read(&id).unwrap().unwrap().content, "a\nb\nmine\n");
+        // And if the write hadn't happened, other devices' changes aren't undone.
+        e.notes.set_content(&id, "a\nb\nmine\nc\n", REMOTE).unwrap();
+        inject_fault_after(2); // before the file is written
+        assert!(e.folder.reconcile().is_err());
+        inject_fault_after(0);
+        std::fs::write(e.folder.abs("x.md"), "a\nb\nmine\nmore\n").unwrap();
+        e.folder.reconcile().unwrap();
+        assert_eq!(e.notes.read(&id).unwrap().unwrap().content, "a\nb\nmine\nmore\nc\n");
     }
 
     #[test]
