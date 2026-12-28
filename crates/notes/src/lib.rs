@@ -29,7 +29,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use automerge::ChangeHash;
 use irohmerge_core::model::notes::{Note, Notes, validate_path};
-use irohmerge_core::store::{Origin, Store};
+use irohmerge_core::store::{KvWrite, Origin, Store};
 use irohmerge_core::{Collection, DocId};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -46,6 +46,11 @@ const MTIME: &str = "notes-mtime";
 /// Where files of notes deleted on other devices go, instead of being deleted.
 const TRASH: &str = ".irohmerge-trash";
 const TRASH_DAYS: u64 = 30;
+/// The shadow a note will have once a file write or move under way is done. Recorded
+/// before touching the file: if the process stops in between, the next round sees from the
+/// file whether the write happened, instead of taking our own write for a user's edit (and
+/// applying its changes a second time).
+const PENDING: &str = "notes-pending";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Shadow {
@@ -140,6 +145,31 @@ fn portable_on(windows: bool, rel: &str) -> bool {
     })
 }
 
+thread_local! {
+    static FAULT_IN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// For tests: make the `n`-th step from now (a file or database write) of a round on this
+/// thread fail, as if the process died there. 0 turns it off.
+#[doc(hidden)]
+pub fn inject_fault_after(n: u64) {
+    FAULT_IN.with(|c| c.set(n));
+}
+
+fn fault() -> Result<()> {
+    FAULT_IN.with(|c| match c.get() {
+        0 => Ok(()),
+        1 => {
+            c.set(0);
+            anyhow::bail!("injected crash")
+        }
+        n => {
+            c.set(n - 1);
+            Ok(())
+        }
+    })
+}
+
 /// The file each live note is written to. Notes sharing a path (created independently on
 /// two devices) are told apart: the one with the smallest id keeps the path, the others get
 /// a "(conflict ...)" name. No two notes ever get the same file. Notes whose path is unsafe
@@ -213,19 +243,49 @@ impl NotesFolder {
     }
 
     fn set_shadow(&self, id: &DocId, s: Option<&Shadow>) -> Result<()> {
-        match s {
-            Some(s) => {
-                self.store.kv_put(SHADOW, &id.to_hex(), &postcard::to_stdvec(&Stored::V2(s.clone()))?)?;
-                match self.file_mtime(&s.path) {
-                    Some(t) => self.store.kv_put(MTIME, &id.to_hex(), &t.to_be_bytes()),
-                    None => self.store.kv_delete(MTIME, &id.to_hex()),
-                }
-            }
-            None => {
-                self.store.kv_delete(MTIME, &id.to_hex())?;
-                self.store.kv_delete(SHADOW, &id.to_hex())
+        fault()?;
+        self.store.kv_write(&self.shadow_writes(id, s)?)
+    }
+
+    /// The writes recording `s` as the shadow of note `id` (with the file's current mtime).
+    fn shadow_writes(&self, id: &DocId, s: Option<&Shadow>) -> Result<Vec<KvWrite>> {
+        let key = id.to_hex();
+        Ok(match s {
+            Some(s) => vec![
+                KvWrite { table: SHADOW, key: key.clone(), value: Some(postcard::to_stdvec(&Stored::V2(s.clone()))?) },
+                KvWrite { table: MTIME, key: key.clone(), value: self.file_mtime(&s.path).map(|t| t.to_be_bytes().to_vec()) },
+            ],
+            None => vec![
+                KvWrite { table: MTIME, key: key.clone(), value: None },
+                KvWrite { table: SHADOW, key: key.clone(), value: None },
+            ],
+        }
+        .into_iter()
+        .chain([KvWrite { table: PENDING, key, value: None }])
+        .collect())
+    }
+
+    /// Record that the file of note `id` is about to become `s` (see [`PENDING`]).
+    fn begin(&self, id: &DocId, s: &Shadow) -> Result<()> {
+        fault()?;
+        self.store.kv_put(PENDING, &id.to_hex(), &postcard::to_stdvec(&Stored::V2(s.clone()))?)
+    }
+
+    /// Finish what a previous round started: a pending write or move whose file is there is
+    /// adopted as the shadow; one that didn't happen is forgotten.
+    fn resolve_pending(&self) -> Result<()> {
+        for (k, v) in self.store.kv_scan(PENDING, "")? {
+            let id: DocId = k.parse()?;
+            let s = decode_shadow(&v)?;
+            let done = std::fs::read_to_string(self.abs(&s.path)).is_ok_and(|c| hash(&c) == s.hash);
+            if done {
+                debug!(path = %s.path, "finishing an interrupted write");
+                self.set_shadow(&id, Some(&s))?;
+            } else {
+                self.store.kv_delete(PENDING, &k)?;
             }
         }
+        Ok(())
     }
 
     fn file_mtime(&self, rel: &str) -> Option<u64> {
@@ -275,6 +335,7 @@ impl NotesFolder {
             for (k, _) in shadows {
                 self.store.kv_delete(SHADOW, &k)?;
                 self.store.kv_delete(MTIME, &k)?;
+                self.store.kv_delete(PENDING, &k)?;
             }
         }
         let id = match on_disk {
@@ -338,6 +399,7 @@ impl NotesFolder {
     }
 
     fn write_file(&self, rel: &str, content: &str) -> Result<()> {
+        fault()?;
         let path = self.abs(rel);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -352,8 +414,9 @@ impl NotesFolder {
             // look like the user emptied the note, and spread to every device.
             f.sync_all()?;
         }
+        fault()?;
         std::fs::rename(&tmp, &path)?;
-        Ok(())
+        fault()
     }
 
     /// Move a file to the trash folder (hidden, so it isn't synced), where it stays for
@@ -373,6 +436,7 @@ impl NotesFolder {
             to.set_file_name(format!("{stem} ({stamp}).md"));
         }
         std::fs::create_dir_all(to.parent().context("no parent")?)?;
+        fault()?;
         std::fs::rename(&from, &to)?;
         // The age in the trash counts from now.
         let _ = std::fs::File::options().write(true).open(&to).and_then(|f| f.set_modified(std::time::SystemTime::now()));
@@ -423,6 +487,7 @@ impl NotesFolder {
         self.check_folder()?;
         let scan = self.scan()?;
         let files = &scan.files;
+        self.resolve_pending()?;
         let mut shadows = self.shadows()?;
         let by_path: HashMap<String, DocId> = shadows.iter().map(|(id, s)| (s.path.clone(), *id)).collect();
         // Notes without a file yet (new from elsewhere, or after the folder changed), by path:
@@ -469,27 +534,34 @@ impl NotesFolder {
                     // note next to it, and the note as it is.
                     let copy = self.copy_path(path, "older copy");
                     info!(%path, %copy, "an older copy of a note was put back; keeping both");
+                    fault()?;
                     self.notes.create(&copy, content, ORIGIN)?;
                     report.created += 1;
+                    let s = Shadow { path: path.clone(), hash: hash(&n.content), heads: heads_of(&n.heads) };
+                    self.begin(id, &s)?;
                     self.write_file(path, &n.content)?;
                     report.written += 1;
-                    let s = Shadow { path: path.clone(), hash: hash(&n.content), heads: heads_of(&n.heads) };
                     self.set_shadow(id, Some(&s))?;
                     shadows.insert(*id, s);
                     continue;
                 }
                 if shadow.hash != h {
                     debug!(%path, "local edit");
-                    self.notes.edit_from(id, &change_hashes(&shadow.heads), content, ORIGIN)?;
-                    if self.notes.read(id)?.is_some_and(|n| n.deleted) {
-                        // Edited here after being deleted elsewhere: keep it.
-                        self.notes.set_deleted(id, false, ORIGIN)?;
-                    }
-                    // The file now reflects the merge base plus this edit, which the
-                    // export below brings up to date.
-                    let s = Shadow { path: path.clone(), hash: h, heads: shadow.heads.clone() };
-                    self.set_shadow(id, Some(&s))?;
-                    shadows.insert(*id, s);
+                    fault()?;
+                    // Recorded together with the edit: if the shadow stayed behind (after a
+                    // crash), the next round would apply the same edit again, duplicating
+                    // its text. The shadow's version is the one the file now matches;
+                    // the export below brings the file up to date with the rest.
+                    // Edited here after being deleted elsewhere: keep it.
+                    let mut s = None;
+                    let base = change_hashes(&shadow.heads);
+                    self.notes.edit_from_with_kv(id, &base, content, true, ORIGIN, |version| {
+                        let new = Shadow { path: path.clone(), hash: h, heads: heads_of(version) };
+                        let writes = self.shadow_writes(id, Some(&new));
+                        s = Some(new);
+                        writes.unwrap_or_default()
+                    })?;
+                    shadows.insert(*id, s.expect("set by the update"));
                     report.imported += 1;
                 }
                 continue;
@@ -508,6 +580,7 @@ impl NotesFolder {
             let (id, heads) = match rename_of {
                 Some(id) => {
                     debug!(%path, "local rename");
+                    fault()?;
                     self.notes.set_path(&id, path, ORIGIN)?;
                     renamed.insert(id);
                     report.renamed_locally += 1;
@@ -516,8 +589,18 @@ impl NotesFolder {
                 None => {
                     debug!(%path, "new local note");
                     report.created += 1;
-                    let id = self.notes.create(path, content, ORIGIN)?;
-                    (id, heads_of(&self.notes.heads(&id)?))
+                    fault()?;
+                    // The shadow is recorded with the note, so a crash can't leave a note
+                    // without one (the file would be imported again as a second note).
+                    let mut s = None;
+                    let id = self.notes.create_with_kv(path, content, ORIGIN, |id, heads| {
+                        let new = Shadow { path: path.clone(), hash: h, heads: heads_of(heads) };
+                        let writes = self.shadow_writes(id, Some(&new));
+                        s = Some(new);
+                        writes.unwrap_or_default()
+                    })?;
+                    shadows.insert(id, s.expect("set by the update"));
+                    continue;
                 }
             };
             let s = Shadow { path: path.clone(), hash: h, heads };
@@ -526,6 +609,7 @@ impl NotesFolder {
         }
         for id in vanished.iter().filter(|id| !renamed.contains(*id)) {
             debug!(path = %shadows[id].path, "local deletion");
+            fault()?;
             self.notes.set_deleted(id, true, ORIGIN)?;
             self.set_shadow(id, None)?;
             shadows.remove(id);
@@ -559,6 +643,8 @@ impl NotesFolder {
         for (note, path) in live {
             let h = hash(&note.content);
             let saved = shadows.get(&note.id).cloned();
+            // Whether a write or move was started, which the shadow must then record.
+            let mut began = false;
             let mut shadow = saved.clone();
             if let Some(s) = shadow.clone().filter(|s| s.path != path) {
                 // Renamed elsewhere (or a path conflict): move our file.
@@ -576,9 +662,13 @@ impl NotesFolder {
                     if let Some(parent) = to.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
+                    let moved = Shadow { path: path.clone(), hash: s.hash, heads: s.heads.clone() };
+                    self.begin(&note.id, &moved)?;
+                    began = true;
+                    fault()?;
                     std::fs::rename(&from, &to)?;
                     report.moved += 1;
-                    shadow = Some(Shadow { path: path.clone(), hash: s.hash, heads: s.heads.clone() });
+                    shadow = Some(moved);
                 } else {
                     shadow = None;
                 }
@@ -600,6 +690,8 @@ impl NotesFolder {
                 if on_disk.as_deref().is_some_and(|c| Some(hash(c)) != known) {
                     continue;
                 }
+                self.begin(&note.id, &Shadow { path: path.clone(), hash: h, heads: heads_of(&note.heads) })?;
+                began = true;
                 self.write_file(&path, &note.content)?;
                 report.written += 1;
             }
@@ -607,7 +699,7 @@ impl NotesFolder {
             // Compared with the saved shadow, not `shadow`: after moving the file, only the
             // saved one still has the old path. Not saving the move would make it look like
             // a rename by the user next round.
-            if saved.as_ref() != Some(&s) {
+            if saved.as_ref() != Some(&s) || began {
                 self.set_shadow(&note.id, Some(&s))?;
             }
         }
@@ -788,6 +880,26 @@ mod tests {
         let mut contents: Vec<_> = files.values().cloned().collect();
         contents.sort();
         assert_eq!(contents, ["one", "two"]);
+        assert_eq!(e.folder.reconcile().unwrap(), Report::default());
+    }
+
+    #[test]
+    fn a_crash_after_writing_then_more_changes_dont_duplicate_text() {
+        let e = env();
+        let id = e.notes.create("x.md", "a\n", REMOTE).unwrap();
+        e.folder.reconcile().unwrap();
+        e.notes.set_content(&id, "a\nb\n", REMOTE).unwrap();
+        // Stop right after the file is written, before that is recorded: steps are the
+        // record of the write about to happen, then three in writing the file.
+        inject_fault_after(4);
+        assert!(e.folder.reconcile().is_err());
+        inject_fault_after(0);
+        assert_eq!(file(&e, "x.md").as_deref(), Some("a\nb\n"));
+        // The note changes again before the next round.
+        e.notes.set_content(&id, "a\nb\nc\n", REMOTE).unwrap();
+        e.folder.reconcile().unwrap();
+        assert_eq!(e.notes.read(&id).unwrap().unwrap().content, "a\nb\nc\n");
+        assert_eq!(file(&e, "x.md").as_deref(), Some("a\nb\nc\n"));
         assert_eq!(e.folder.reconcile().unwrap(), Report::default());
     }
 
