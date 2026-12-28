@@ -420,6 +420,9 @@ impl KdbxBridge {
     fn save(&self, db: &Database) -> Result<()> {
         let dir = self.path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
+        // A symlinked database (e.g. into a synced folder) is written where it really is, so
+        // the link stays.
+        let path = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
         // KeePassXC writes KDBX 4.0, but the library can only write the current minor
         // version (4.1, readable by KeePassXC 2.7+ and KeePassDX). Upgrade a copy so the
         // in-memory change detection isn't affected.
@@ -433,15 +436,15 @@ impl KdbxBridge {
         #[cfg(unix)]
         let mode = {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::metadata(&self.path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o600)
+            std::fs::metadata(&path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o600)
         };
-        if self.path.exists() {
-            let mut bak = self.path.clone().into_os_string();
+        if path.exists() {
+            let mut bak = path.clone().into_os_string();
             bak.push(".irohmerge.bak");
-            std::fs::copy(&self.path, &bak)?;
+            std::fs::copy(&path, &bak)?;
         }
-        let file_name = self.path.file_name().context("kdbx path has no file name")?.to_string_lossy();
-        let tmp = self.path.with_file_name(format!(".{file_name}.irohmerge-tmp"));
+        let file_name = path.file_name().context("kdbx path has no file name")?.to_string_lossy();
+        let tmp = path.with_file_name(format!(".{file_name}.irohmerge-tmp"));
         {
             use std::io::Write;
             let _ = std::fs::remove_file(&tmp);
@@ -455,7 +458,7 @@ impl KdbxBridge {
             f.write_all(&buf)?;
             f.sync_all()?;
         }
-        std::fs::rename(&tmp, &self.path)?;
+        std::fs::rename(&tmp, &path)?;
         Ok(())
     }
 

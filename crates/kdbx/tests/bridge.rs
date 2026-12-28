@@ -287,4 +287,17 @@ fn switching_databases_deletes_nothing() {
         assert_eq!(std::fs::metadata(&other).unwrap().permissions().mode() & 0o777, 0o600);
     }
     assert_eq!(bridge.reconcile().unwrap(), Default::default());
+
+    // A symlinked database stays a symlink when written.
+    #[cfg(unix)]
+    {
+        let link = d._dir.path().join("Linked.kdbx");
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        let bridge = KdbxBridge::new(d.pw.clone(), d.store.clone(), &link, None);
+        d.pw.set_fields(&id, &BTreeMap::from([(passwords::FIELD_TITLE.to_owned(), Some(PlainValue::text("Mail 2", false)))]), REMOTE)
+            .unwrap();
+        assert!(bridge.reconcile().unwrap().file_written);
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(open(&other).entry(EntryId::from_uuid(uuid::Uuid::from_bytes(id.0))).unwrap().get_title() == Some("Mail 2"));
+    }
 }
