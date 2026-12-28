@@ -61,19 +61,28 @@ pub async fn start(data_dir: PathBuf, default_name: &str) -> Result<()> {
         *BACKEND.lock().unwrap() = Some(backend);
         return Ok(());
     }
-    let current = BACKEND.lock().unwrap().clone();
-    let host = match current {
-        Some(Backend::Local(h, dir)) if dir == data_dir => h,
-        other => {
-            // A different data directory: stop the old device first.
-            if let Some(Backend::Local(old, _)) = other {
-                old.stop().await;
+    // Find or create the host in one step: the UI, the background service and the sync
+    // adapters may all start at the same time, and must share one host (two would run two
+    // nodes on the same data).
+    let (host, replaced) = {
+        let mut backend = BACKEND.lock().unwrap();
+        match &*backend {
+            Some(Backend::Local(h, dir)) if *dir == data_dir => (h.clone(), None),
+            other => {
+                let replaced = match other {
+                    Some(Backend::Local(old, _)) => Some(old.clone()),
+                    _ => None,
+                };
+                let h = Host::new(Box::new(JsonSettings { data_dir: data_dir.clone(), default_name: default_name.to_owned() }));
+                *backend = Some(Backend::Local(h.clone(), data_dir));
+                (h, replaced)
             }
-            let h = Host::new(Box::new(JsonSettings { data_dir: data_dir.clone(), default_name: default_name.to_owned() }));
-            *BACKEND.lock().unwrap() = Some(Backend::Local(h.clone(), data_dir));
-            h
         }
     };
+    // A different data directory: stop the old device first.
+    if let Some(old) = replaced {
+        old.stop().await;
+    }
     host.start().await
 }
 
