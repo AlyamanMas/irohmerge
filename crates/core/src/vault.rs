@@ -370,6 +370,14 @@ impl Vault {
                     tombstones.push(wk.id);
                     changed = true;
                 }
+                (Some(KeyRecord::Tombstone(None)), Some(k)) if referenced.contains(&wk.id) => {
+                    // We erased the key when its value was replaced here, but meanwhile
+                    // another device kept the value (in the history, say): take the key back
+                    // while it's referenced, or this device could never read that value.
+                    let key = SecretKey32(*k);
+                    self.put_record(doc, &wk.id, &KeyRecord::Tombstone(Some(self.seal_key(&vk, doc, &wk.id, &key))))?;
+                    changed = true;
+                }
                 _ => {}
             }
         }
