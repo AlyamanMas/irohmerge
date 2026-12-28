@@ -392,9 +392,15 @@ impl SettingsStore for TomlSettings {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = self.path.with_extension("toml.tmp");
+        // Write where a symlinked file (dotfile managers) really is, keeping the link, and
+        // keep the file's permissions.
+        let target = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+        let tmp = target.with_extension("toml.tmp");
         std::fs::write(&tmp, out)?;
-        std::fs::rename(&tmp, &self.path)?;
+        if let Ok(m) = std::fs::metadata(&target) {
+            std::fs::set_permissions(&tmp, m.permissions())?;
+        }
+        std::fs::rename(&tmp, &target)?;
         Ok(())
     }
 }
@@ -543,6 +549,21 @@ mod tests {
         store.save(&s).unwrap();
         assert!(!store.load().unwrap().calendars);
         assert!(!TomlSettings { path: "/nix/store/x-config.toml".into() }.editable());
+
+        // A symlinked file (dotfile managers) stays a symlink, and keeps its permissions.
+        use std::os::unix::fs::PermissionsExt;
+        let real = dir.path().join("dotfiles-config.toml");
+        std::fs::write(&real, "device_name = \"pc\"\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("linked.toml");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let store = TomlSettings { path: link.clone() };
+        let mut s = store.load().unwrap();
+        s.device_name = "renamed".into();
+        store.save(&s).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(std::fs::read_to_string(&real).unwrap().contains("renamed"));
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]
