@@ -162,6 +162,8 @@ struct World {
     written: BTreeSet<String>,
     /// Lines a user removed on purpose (edited away or deleted with their file).
     removed: BTreeSet<String>,
+    /// Files open in an editor that doesn't reload them: (device, path) -> content loaded.
+    buffers: BTreeMap<(usize, String), String>,
     log: Vec<String>,
 }
 
@@ -207,6 +209,7 @@ impl World {
                     let content: Vec<String> = (0..n).map(|_| self.token()).collect();
                     write(&dir.join(p), &join(&content));
                     self.note(format!("dev{d}: create {p} {content:?}"));
+                    self.buffers.remove(&(d, p.to_owned()));
                 }
             }
             // Edit a note: add, remove or replace a line.
@@ -229,6 +232,8 @@ impl World {
                 }
                 write(&dir.join(&p), &join(&ls));
                 self.note(format!("dev{d}: edit {p} -> {ls:?}"));
+                // (Another editor would notice, or the user would.)
+                self.buffers.remove(&(d, p.clone()));
             }
             // Rename.
             35..=41 => {
@@ -237,6 +242,7 @@ impl World {
                 if !files.contains_key(to) {
                     std::fs::create_dir_all(dir.join(to).parent().unwrap()).unwrap();
                     std::fs::rename(dir.join(&p), dir.join(to)).unwrap();
+                    self.buffers.remove(&(d, p.clone()));
                     self.note(format!("dev{d}: rename {p} -> {to}"));
                 }
             }
@@ -247,6 +253,7 @@ impl World {
                     self.remove(&l);
                 }
                 std::fs::remove_file(dir.join(&p)).unwrap();
+                self.buffers.remove(&(d, p.clone()));
                 self.note(format!("dev{d}: delete {p}"));
             }
             // Put an older copy back (from a backup): an earlier content with an old mtime.
@@ -278,8 +285,37 @@ impl World {
                 let _ = std::fs::remove_file(dir.join(".irohmerge-notes"));
                 self.note(format!("dev{d}: folder marker lost"));
             }
+            // An editor that doesn't reload opens a file, or saves its (maybe stale) copy.
+            53..=56 => {
+                let Some(p) = self.rng.pick(&paths).cloned() else { return };
+                match self.buffers.remove(&(d, p.clone())) {
+                    None => {
+                        self.note(format!("dev{d}: editor opens {p}"));
+                        let content = files[&p].clone();
+                        self.buffers.insert((d, p), content);
+                    }
+                    Some(buf) => {
+                        // The bridge has seen what's in the file by now (otherwise the save
+                        // just overwrites an edit nobody could have synced).
+                        if self.devices[d].reconcile(None).is_err() {
+                            return;
+                        }
+                        let mut ls = lines(&buf);
+                        if !ls.is_empty() && self.rng.chance(50) {
+                            let i = self.rng.below(ls.len());
+                            let old = ls.remove(i);
+                            self.remove(&old);
+                        }
+                        let i = self.rng.below(ls.len() + 1);
+                        let t = self.token();
+                        ls.insert(i, t);
+                        write(&dir.join(&p), &join(&ls));
+                        self.note(format!("dev{d}: editor saves {p} -> {ls:?}"));
+                    }
+                }
+            }
             // Reconcile, possibly crashing midway.
-            53..=79 => {
+            57..=79 => {
                 let fault = self.rng.chance(30).then(|| 1 + self.rng.below(6) as u64);
                 let r = self.devices[d].reconcile(fault);
                 self.note(format!("dev{d}: reconcile (fault {fault:?}) -> {r:?}"));
@@ -393,6 +429,7 @@ fn run(seed: u64, devices: usize, steps: usize) -> Result<(), String> {
         next_token: 0,
         written: BTreeSet::new(),
         removed: BTreeSet::new(),
+        buffers: BTreeMap::new(),
         log: vec![],
     };
     for _ in 0..steps {

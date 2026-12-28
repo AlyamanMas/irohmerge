@@ -51,8 +51,8 @@ const TRASH_DAYS: u64 = 30;
 /// file whether the write happened, instead of taking our own write for a user's edit (and
 /// applying its changes a second time).
 const PENDING: &str = "notes-pending";
-/// Versions of each note written to its file since the file was last edited here (see
-/// `edit_base`), most recent last.
+/// Recent versions of each note's file (see `edit_base`), most recent last, and whether we
+/// wrote them (with changes from elsewhere) or they were saved here.
 const WRITTEN: &str = "notes-written";
 const WRITTEN_KEEP: usize = 5;
 
@@ -217,16 +217,13 @@ fn file_paths(notes: &[Note]) -> HashMap<DocId, String> {
     out
 }
 
-/// How many lines differ between two texts (ignoring order).
-fn line_distance(a: &str, b: &str) -> usize {
-    let mut counts: HashMap<&str, i64> = HashMap::new();
-    for l in a.lines() {
-        *counts.entry(l).or_insert(0) += 1;
+/// How often each line occurs in a text.
+fn line_counts(s: &str) -> HashMap<&str, i64> {
+    let mut m = HashMap::new();
+    for l in s.lines() {
+        *m.entry(l).or_insert(0) += 1;
     }
-    for l in b.lines() {
-        *counts.entry(l).or_insert(0) -= 1;
-    }
-    counts.values().map(|n| n.unsigned_abs() as usize).sum()
+    m
 }
 
 /// Whether `file` contains the change from `before` to `after` (by lines): all lines it
@@ -323,47 +320,58 @@ impl NotesFolder {
         .collect())
     }
 
-    fn remember_written(&self, id: &DocId, heads: Vec<[u8; 32]>) -> Result<()> {
-        let key = id.to_hex();
-        let mut list: Vec<Vec<[u8; 32]>> =
-            self.store.kv_get(WRITTEN, &key)?.and_then(|b| postcard::from_bytes(&b).ok()).unwrap_or_default();
-        list.retain(|h| *h != heads);
-        list.push(heads);
+    fn versions(&self, id: &DocId) -> Result<Vec<(Vec<[u8; 32]>, bool)>> {
+        Ok(self.store.kv_get(WRITTEN, &id.to_hex())?.and_then(|b| postcard::from_bytes(&b).ok()).unwrap_or_default())
+    }
+
+    /// `list` with a version added (written by us, or saved here).
+    fn add_version(mut list: Vec<(Vec<[u8; 32]>, bool)>, heads: Vec<[u8; 32]>, ours: bool) -> Vec<(Vec<[u8; 32]>, bool)> {
+        list.retain(|(h, _)| *h != heads);
+        list.push((heads, ours));
         if list.len() > WRITTEN_KEEP {
             list.remove(0);
         }
-        self.store.kv_put(WRITTEN, &key, &postcard::to_stdvec(&list)?)
+        list
+    }
+
+    fn remember_written(&self, id: &DocId, heads: Vec<[u8; 32]>) -> Result<()> {
+        let list = Self::add_version(self.versions(id)?, heads, true);
+        self.store.kv_put(WRITTEN, &id.to_hex(), &postcard::to_stdvec(&list)?)
     }
 
     /// The version a local edit is based on. Normally the one the file last had. But an
     /// editor that doesn't reload files saves its (stale) copy over a newer version we wrote
     /// meanwhile; taken as based on the newer one, that save would delete everything added
-    /// since. So of the versions the file had (the last one saved here, and those we wrote
-    /// since), take the one the new content is closest to. (If unsure, this keeps text:
-    /// deleting exactly what arrived meanwhile takes a second try.)
+    /// since. So if the new content looks like an edit of an earlier version the file had
+    /// (the last one saved here, or one we wrote), it's taken as based on that one: it has
+    /// none of the lines added since, all of the lines removed since, and still lines of
+    /// that version (it isn't a rewrite). Only versions followed by one we wrote count:
+    /// going back to a version saved here otherwise is an undo, not a stale save. (If unsure,
+    /// this keeps text: deleting exactly what arrived meanwhile takes a second try.)
     fn edit_base(&self, id: &DocId, shadow: &Shadow, content: &str) -> Result<Vec<ChangeHash>> {
         let latest = change_hashes(&shadow.heads);
-        let written: Vec<Vec<[u8; 32]>> =
-            self.store.kv_get(WRITTEN, &id.to_hex())?.and_then(|b| postcard::from_bytes(&b).ok()).unwrap_or_default();
-        if written.iter().all(|h| *h == shadow.heads) {
-            return Ok(latest);
-        }
-        let distance = |base: &[ChangeHash]| -> Result<Option<usize>> {
-            Ok(self.notes.content_at(id, base)?.map(|old| line_distance(&old, content)))
-        };
-        let Some(mut best_distance) = distance(&latest)? else { return Ok(latest) };
-        let mut best = latest;
-        for heads in written.iter().rev().filter(|h| **h != shadow.heads) {
+        let versions = self.versions(id)?;
+        let Some(last_ours) = versions.iter().rposition(|(_, ours)| *ours) else { return Ok(latest) };
+        let Some(now) = self.notes.content_at(id, &latest)? else { return Ok(latest) };
+        let new = line_counts(content);
+        let current = line_counts(&now);
+        for (heads, _) in versions[..last_ours].iter().rev().filter(|(h, _)| *h != shadow.heads) {
             let heads = change_hashes(heads);
-            if let Some(d) = distance(&heads)?
-                && d < best_distance
-            {
+            let Some(old) = self.notes.content_at(id, &heads)? else { continue };
+            let old = line_counts(&old);
+            let count = |m: &HashMap<&str, i64>, l: &str| m.get(l).copied().unwrap_or(0);
+            let added: Vec<&str> = current.keys().filter(|l| count(&current, l) > count(&old, l)).copied().collect();
+            let removed: Vec<&str> = old.keys().filter(|l| count(&old, l) > count(&current, l)).copied().collect();
+            let stale = !added.is_empty()
+                && added.iter().all(|l| count(&new, l) <= count(&old, l))
+                && removed.iter().all(|l| count(&new, l) >= count(&old, l))
+                && old.keys().any(|l| count(&current, l) > 0 && count(&new, l) > 0);
+            if stale {
                 debug!(doc = %id, "the edit is based on an earlier version of the file");
-                best_distance = d;
-                best = heads;
+                return Ok(heads);
             }
         }
-        Ok(best)
+        Ok(latest)
     }
 
     /// Record that the file of note `id` is about to become `s` (see [`PENDING`]).
@@ -699,7 +707,11 @@ impl NotesFolder {
                         // The versions the file had from now on: this one (an editor may save
                         // over later ones with it). After a stale save, none: the next save is
                         // then taken as it is, so deleting what arrived meanwhile works too.
-                        let list: Vec<Vec<[u8; 32]>> = if stale { vec![] } else { vec![heads_of(version)] };
+                        let list = if stale {
+                            vec![]
+                        } else {
+                            Self::add_version(self.versions(id).unwrap_or_default(), heads_of(version), false)
+                        };
                         writes.push(KvWrite { table: WRITTEN, key: id.to_hex(), value: postcard::to_stdvec(&list).ok() });
                         s = Some(new);
                         writes
@@ -713,6 +725,8 @@ impl NotesFolder {
                 debug!(%path, "file matches a note");
                 let s = Shadow { path: path.clone(), hash: h, heads: heads_of(&n.heads) };
                 self.set_shadow(&n.id, Some(&s))?;
+                let list = Self::add_version(vec![], heads_of(&n.heads), false);
+                self.store.kv_put(WRITTEN, &n.id.to_hex(), &postcard::to_stdvec(&list)?)?;
                 shadows.insert(n.id, s);
                 continue;
             }
@@ -738,9 +752,11 @@ impl NotesFolder {
                     let mut s = None;
                     let id = self.notes.create_with_kv(path, content, ORIGIN, |id, heads| {
                         let new = Shadow { path: path.clone(), hash: h, heads: heads_of(heads) };
-                        let writes = self.shadow_writes(id, Some(&new));
+                        let mut writes = self.shadow_writes(id, Some(&new)).unwrap_or_default();
+                        let list = Self::add_version(vec![], heads_of(heads), false);
+                        writes.push(KvWrite { table: WRITTEN, key: id.to_hex(), value: postcard::to_stdvec(&list).ok() });
                         s = Some(new);
-                        writes.unwrap_or_default()
+                        writes
                     })?;
                     shadows.insert(id, s.expect("set by the update"));
                     continue;
