@@ -140,6 +140,45 @@ fn portable_on(windows: bool, rel: &str) -> bool {
     })
 }
 
+/// The file each live note is written to. Notes sharing a path (created independently on
+/// two devices) are told apart: the one with the smallest id keeps the path, the others get
+/// a "(conflict ...)" name. No two notes ever get the same file. Notes whose path is unsafe
+/// or can't be a file on this system get none.
+fn file_paths(notes: &[Note]) -> HashMap<DocId, String> {
+    let mut sorted: Vec<&Note> = notes.iter().filter(|n| !n.deleted).collect();
+    sorted.sort_by_key(|n| n.id);
+    let mut out = HashMap::new();
+    let mut taken: HashSet<String> = HashSet::new();
+    let mut losers = Vec::new();
+    for n in sorted {
+        if validate_path(&n.path).is_err() {
+            warn!(doc = %n.id, path = ?n.path, "ignoring note with an unsafe path");
+        } else if !portable(&n.path) {
+            // E.g. "aux.md" from another system: Windows would write it to a device.
+            warn!(doc = %n.id, path = ?n.path, "can't keep this note as a file on this system");
+        } else if taken.insert(n.path.clone()) {
+            out.insert(n.id, n.path.clone());
+        } else {
+            losers.push(n);
+        }
+    }
+    // After every note's own path is reserved, so a conflict name never takes the path of
+    // a note that comes later (e.g. a conflict file that became a note of its own).
+    for n in losers {
+        let stem = n.path.trim_end_matches(".md");
+        let short = &n.id.to_hex()[..8];
+        let path = (1..)
+            .map(|i| if i == 1 { format!("{stem} (conflict {short}).md") } else { format!("{stem} (conflict {short} {i}).md") })
+            .find(|p| !taken.contains(p))
+            .expect("a free name");
+        if validate_path(&path).is_ok() && portable(&path) {
+            taken.insert(path.clone());
+            out.insert(n.id, path);
+        }
+    }
+    out
+}
+
 fn hash(s: &str) -> [u8; 32] {
     *blake3::hash(s.as_bytes()).as_bytes()
 }
@@ -388,10 +427,14 @@ impl NotesFolder {
         let by_path: HashMap<String, DocId> = shadows.iter().map(|(id, s)| (s.path.clone(), *id)).collect();
         // Notes without a file yet (new from elsewhere, or after the folder changed), by path:
         // a file with the same path and content is that note, not a new one.
+        // Matched by the path the note is written to, which for a note sharing its path
+        // with another is a "(conflict ...)" name.
+        let all = self.notes.all()?;
+        let placed = file_paths(&all);
         let mut unshadowed: HashMap<String, Note> = HashMap::new();
-        for n in self.notes.all()? {
-            if !n.deleted && !shadows.contains_key(&n.id) {
-                unshadowed.entry(n.path.clone()).or_insert(n);
+        for n in all {
+            if let Some(p) = placed.get(&n.id).filter(|_| !shadows.contains_key(&n.id)) {
+                unshadowed.insert(p.clone(), n);
             }
         }
 
@@ -492,7 +535,7 @@ impl NotesFolder {
         // ---- export ----
         let mut notes = self.notes.all()?;
         notes.sort_by_key(|n| n.id);
-        let mut taken: HashSet<String> = HashSet::new();
+        let mut placed = file_paths(&notes);
         let mut live: Vec<(Note, String)> = Vec::new();
         for note in notes {
             if note.deleted {
@@ -508,29 +551,15 @@ impl NotesFolder {
                 }
                 continue;
             }
-            if validate_path(&note.path).is_err() {
-                warn!(doc = %note.id, path = ?note.path, "ignoring note with an unsafe path");
-                continue;
+            match placed.remove(&note.id) {
+                Some(path) => live.push((note, path)),
+                None => warn!(doc = %note.id, path = ?note.path, "can't keep this note as a file here"),
             }
-            if !portable(&note.path) {
-                // E.g. "aux.md" from another system: Windows would write it to a device.
-                warn!(doc = %note.id, path = ?note.path, "can't keep this note as a file on this system");
-                continue;
-            }
-            // Two notes with the same path (created independently): the one with the
-            // smaller id keeps it, the other gets a distinct file name.
-            let mut path = note.path.clone();
-            if !taken.insert(path.clone()) {
-                let stem = path.trim_end_matches(".md");
-                let short = &note.id.to_hex()[..8];
-                path = format!("{stem} (conflict {short}).md");
-                taken.insert(path.clone());
-            }
-            live.push((note, path));
         }
         for (note, path) in live {
             let h = hash(&note.content);
-            let mut shadow = shadows.get(&note.id).cloned();
+            let saved = shadows.get(&note.id).cloned();
+            let mut shadow = saved.clone();
             if let Some(s) = shadow.clone().filter(|s| s.path != path) {
                 // Renamed elsewhere (or a path conflict): move our file.
                 if !self.unchanged_on_disk(&s.path, Some(&s.hash)) {
@@ -575,7 +604,10 @@ impl NotesFolder {
                 report.written += 1;
             }
             let s = Shadow { path, hash: h, heads: heads_of(&note.heads) };
-            if shadow.as_ref() != Some(&s) {
+            // Compared with the saved shadow, not `shadow`: after moving the file, only the
+            // saved one still has the old path. Not saving the move would make it look like
+            // a rename by the user next round.
+            if saved.as_ref() != Some(&s) {
                 self.set_shadow(&note.id, Some(&s))?;
             }
         }
@@ -757,6 +789,49 @@ mod tests {
         contents.sort();
         assert_eq!(contents, ["one", "two"]);
         assert_eq!(e.folder.reconcile().unwrap(), Report::default());
+    }
+
+    #[test]
+    fn a_conflict_name_never_takes_another_notes_file() {
+        let e = env();
+        let a = e.notes.create("d.md", "one", REMOTE).unwrap();
+        let b = e.notes.create("d.md", "two", REMOTE).unwrap();
+        // A note whose own path is the name the loser of "d.md" would get (e.g. a conflict
+        // file that became a note of its own on another device).
+        let loser = a.max(b);
+        e.notes.create(&format!("d (conflict {}).md", &loser.to_hex()[..8]), "three", REMOTE).unwrap();
+        e.folder.reconcile().unwrap();
+        let mut contents: Vec<_> = e.folder.scan().unwrap().files.into_values().collect();
+        contents.sort();
+        assert_eq!(contents, ["one", "three", "two"]);
+        assert_eq!(e.folder.reconcile().unwrap(), Report::default());
+    }
+
+    #[test]
+    fn a_file_moved_to_a_conflict_name_is_not_a_rename() {
+        let e = env();
+        let mine = e.notes.create("dup.md", "mine", REMOTE).unwrap();
+        e.folder.reconcile().unwrap();
+        // A note with the same path arrives that sorts first: it takes "dup.md", and our
+        // file moves to a conflict name.
+        let seed = (0..).find(|s| {
+            irohmerge_core::ids::seed_random_ids(Some(*s));
+            DocId::random() < mine
+        });
+        irohmerge_core::ids::seed_random_ids(seed);
+        let theirs = e.notes.create("dup.md", "theirs", REMOTE).unwrap();
+        irohmerge_core::ids::seed_random_ids(None);
+        assert!(theirs < mine);
+        let r = e.folder.reconcile().unwrap();
+        assert_eq!(r.moved, 1);
+        let conflict = format!("dup (conflict {}).md", &mine.to_hex()[..8]);
+        assert_eq!(file(&e, &conflict).as_deref(), Some("mine"));
+        // The other note's file is written once ours moved away; the move isn't taken for
+        // a local rename.
+        assert_eq!(e.folder.reconcile().unwrap(), Report { written: 1, ..Report::default() });
+        assert_eq!(e.folder.reconcile().unwrap(), Report::default());
+        assert_eq!(e.notes.read(&mine).unwrap().unwrap().path, "dup.md");
+        assert_eq!(file(&e, "dup.md").as_deref(), Some("theirs"));
     }
 
     #[test]
