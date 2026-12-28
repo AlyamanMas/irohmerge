@@ -299,7 +299,10 @@ impl World {
                 .filter(|id| db.entry(*id).is_some_and(|e| e.history.as_ref().is_some_and(|h| !h.get_entries().is_empty())))
                 .collect();
             let Some(&id) = with_history.get(self.rng.below(with_history.len().max(1))) else { return };
+            let t = self.tick();
             let mut e = db.entry_mut(id).unwrap();
+            // KeePassXC marks the entry modified.
+            e.times.last_modification = Some(t);
             let h = e.history.take().unwrap();
             let entries = h.get_entries().to_vec();
             let drop = self.rng.below(entries.len());

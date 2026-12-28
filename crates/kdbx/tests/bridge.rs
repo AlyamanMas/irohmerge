@@ -126,10 +126,13 @@ fn import_edit_export_roundtrip() {
     assert_eq!(e.attachments_named().count(), 1);
     assert_eq!(d.bridge.reconcile().unwrap(), Default::default());
 
-    // Deleting a history entry in "KeePassXC" shreds it in the CRDT.
+    // Deleting a history entry in "KeePassXC" (which marks the entry modified) shreds it
+    // in the CRDT.
     let mut db = open(&d.path);
     {
         let mut e = db.entry_mut(eid).unwrap();
+        let t = e.times.last_modification.unwrap() + chrono::Duration::seconds(5);
+        e.times.last_modification = Some(t);
         let mut h = e.history.take().unwrap();
         let kept: Vec<_> = h.get_entries().iter().filter(|x| x.get_password() != Some("v1")).cloned().collect();
         h = Default::default();

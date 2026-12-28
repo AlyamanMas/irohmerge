@@ -792,7 +792,6 @@ impl KdbxBridge {
                         updates.insert(k.clone(), None);
                     }
                 }
-                let values_changed = !updates.is_empty();
                 if current.as_ref().is_none_or(|c| c.deleted) {
                     // Deleted elsewhere but still in the file: the export removes it, unless
                     // it was edited here, in which case it is brought back.
@@ -858,11 +857,12 @@ impl KdbxBridge {
                 let file_ids: BTreeSet<&String> = snap.history.iter().map(|h| &h.file_id).collect();
                 // A history entry missing from the file was deleted there (KeePassXC's
                 // history tab), unless the file is an older copy, which lacks what was added
-                // since. Deleting history changes nothing else, while an older copy also has
-                // older values: so only when the values are as synced (and the times say the
-                // entry isn't older). Entries we added to keep values safe (replaced versions,
-                // concurrent edits) are never deleted that way; that takes the app.
-                let as_synced = !values_changed && snap.times.modified >= sh.times.1;
+                // since (also history merged from other devices, which doesn't change the
+                // entry's time). KeePassXC marks the entry modified when history is deleted, so
+                // only when the entry is newer than what was synced. Entries we added to keep
+                // values safe (replaced versions, concurrent edits) are never deleted that
+                // way; that takes the app.
+                let as_synced = snap.times.modified > sh.times.1;
                 let removed: Vec<String> = sh
                     .history
                     .iter()
@@ -1105,8 +1105,15 @@ impl KdbxBridge {
         let mut map = BTreeMap::new();
         let mut wanted_hist: Vec<(String, Entry)> = Vec::new();
         let base = db.entry(eid).map(|e| (*e).clone()).context("entry vanished")?;
+        // KeePass times have whole seconds, and a history entry's id in the file comes from
+        // its time: versions from the same second are spread over the following seconds, so
+        // each has its own id (the history is sorted, so this is the same every time).
+        let mut used: BTreeSet<i64> = BTreeSet::new();
         for h in &item.history {
-            let time = secs(h.time);
+            let mut time = secs(h.time);
+            while !used.insert(time) {
+                time += 1000;
+            }
             let mut he = base.clone();
             he.history = None;
             // Entries imported from KeePass carry all fields; preserved conflicts only carry
