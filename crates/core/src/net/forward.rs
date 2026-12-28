@@ -94,8 +94,9 @@ pub struct Forwards {
     exposed: RwLock<BTreeMap<String, String>>,
     running: Mutex<BTreeMap<u64, Running>>,
     next_id: AtomicU64,
-    /// One connection per peer, shared by all forwarded TCP connections.
-    conns: tokio::sync::Mutex<HashMap<DeviceId, Connection>>,
+    /// One connection per peer, shared by all forwarded TCP connections. Each peer has its
+    /// own lock, so connecting to one that is unreachable doesn't hold up the others.
+    conns: Mutex<HashMap<DeviceId, Arc<tokio::sync::Mutex<Option<Connection>>>>>,
 }
 
 impl Forwards {
@@ -104,7 +105,7 @@ impl Forwards {
             exposed: RwLock::new(exposed),
             running: Mutex::new(BTreeMap::new()),
             next_id: AtomicU64::new(1),
-            conns: tokio::sync::Mutex::new(HashMap::new()),
+            conns: Mutex::new(HashMap::new()),
         })
     }
 
@@ -161,44 +162,56 @@ impl Forwards {
         Ok(self.list().into_iter().find(|f| f.id == id).expect("just added"))
     }
 
-    pub fn remove(&self, id: u64) -> Result<()> {
+    /// Stop a forward. Its port is free again when this returns.
+    pub async fn remove(&self, id: u64) -> Result<()> {
         let r = self.running.lock().unwrap().remove(&id).context("no such forward")?;
         r.task.abort();
+        let _ = r.task.await;
         Ok(())
     }
 
     /// Stop all forwards (persistent ones only if `persistent`).
-    pub fn remove_all(&self, persistent: bool) {
-        self.running.lock().unwrap().retain(|_, r| {
-            let remove = persistent || !r.persistent;
-            if remove {
-                r.task.abort();
-            }
-            !remove
-        });
+    pub async fn remove_all(&self, persistent: bool) {
+        let stopped: Vec<Running> = {
+            let mut running = self.running.lock().unwrap();
+            let ids: Vec<u64> = running.iter().filter(|(_, r)| persistent || !r.persistent).map(|(id, _)| *id).collect();
+            ids.iter().filter_map(|id| running.remove(id)).collect()
+        };
+        for r in stopped {
+            r.task.abort();
+            let _ = r.task.await;
+        }
     }
 
     /// Close cached connections to a peer (e.g. when it was removed).
     pub async fn forget_peer(&self, peer: &DeviceId) {
-        if let Some(c) = self.conns.lock().await.remove(peer) {
+        let slot = self.conns.lock().unwrap().remove(peer);
+        if let Some(c) = slot.and_then(|s| s.try_lock().ok().and_then(|mut c| c.take())) {
             c.close(0u32.into(), b"removed");
         }
     }
 
-    async fn connection(&self, dialer: &dyn Dialer, peer: DeviceId) -> Result<(Connection, Vec<u8>)> {
-        let mut conns = self.conns.lock().await;
-        if let Some(c) = conns.get(&peer).filter(|c| c.close_reason().is_none()) {
-            return Ok((c.clone(), dialer.secret()));
+    /// Open a stream to `peer`, on the shared connection if it still works, else on a new one
+    /// (e.g. after the peer restarted, before the old connection timed out).
+    async fn open(&self, dialer: &dyn Dialer, peer: DeviceId) -> Result<(Sender, Receiver)> {
+        let slot = self.conns.lock().unwrap().entry(peer).or_default().clone();
+        let mut conn = slot.lock().await;
+        let secret = dialer.secret();
+        if let Some(c) = conn.as_ref().filter(|c| c.close_reason().is_none()) {
+            match channel::open_stream(c, &secret, LABEL).await {
+                Ok(s) => return Ok(s),
+                Err(e) => debug!(peer = %peer.fmt_short(), "shared connection failed, reconnecting: {e:#}"),
+            }
         }
-        let conn = dialer.connect(peer).await?;
-        conns.insert(peer, conn.clone());
-        Ok((conn, dialer.secret()))
+        let c = dialer.connect(peer).await?;
+        *conn = Some(c.clone());
+        drop(conn);
+        channel::open_stream(&c, &secret, LABEL).await
     }
 
     /// Ask a peer which services it exposes.
     pub async fn remote_services(&self, dialer: &dyn Dialer, peer: DeviceId) -> Result<Vec<String>> {
-        let (conn, secret) = self.connection(dialer, peer).await?;
-        let (mut tx, mut rx) = channel::open_stream(&conn, &secret, LABEL).await?;
+        let (mut tx, mut rx) = self.open(dialer, peer).await?;
         tx.send(&Request::List).await?;
         let reply = rx.recv::<Reply>().await?.context("the device closed the stream")?;
         let _ = tx.finish();
@@ -280,8 +293,7 @@ async fn accept_loop(fwd: Arc<Forwards>, dialer: Arc<dyn Dialer>, listener: TcpL
             stats.open.fetch_add(1, Ordering::Relaxed);
             stats.total.fetch_add(1, Ordering::Relaxed);
             let r = async {
-                let (conn, secret) = fwd.connection(dialer.as_ref(), spec.device).await?;
-                let (mut tx, mut rx) = channel::open_stream(&conn, &secret, LABEL).await?;
+                let (mut tx, mut rx) = fwd.open(dialer.as_ref(), spec.device).await?;
                 tx.send(&Request::Open { service: spec.service.clone() }).await?;
                 match rx.recv::<Reply>().await?.context("the device closed the stream")? {
                     Reply::Opened => {}

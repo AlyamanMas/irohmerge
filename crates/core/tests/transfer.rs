@@ -219,7 +219,7 @@ async fn forward_ports_to_exposed_services() {
     })
     .await;
 
-    a.remove_forward(fwd.id).unwrap();
+    a.remove_forward(fwd.id).await.unwrap();
     assert!(tokio::net::TcpStream::connect(&fwd.listen).await.is_err());
 
     a.shutdown().await;

@@ -624,8 +624,8 @@ impl Node {
         self.inner.forwards.add(Arc::new(self.dialer()), spec, persistent).await
     }
 
-    pub fn remove_forward(&self, id: u64) -> Result<()> {
-        self.inner.forwards.remove(id)
+    pub async fn remove_forward(&self, id: u64) -> Result<()> {
+        self.inner.forwards.remove(id).await
     }
 
     pub fn forwards(&self) -> Vec<ForwardInfo> {
@@ -638,8 +638,8 @@ impl Node {
     }
 
     /// Stop forwards; with `persistent` false only those added at runtime.
-    pub fn remove_forwards(&self, persistent: bool) {
-        self.inner.forwards.remove_all(persistent)
+    pub async fn remove_forwards(&self, persistent: bool) {
+        self.inner.forwards.remove_all(persistent).await
     }
 
     fn dialer(&self) -> NodeDialer {
@@ -708,7 +708,7 @@ impl Node {
         for t in &self.tasks {
             t.abort();
         }
-        self.inner.forwards.remove_all(true);
+        self.inner.forwards.remove_all(true).await;
         if let Err(e) = self.router.shutdown().await {
             warn!("router shutdown: {e}");
         }

@@ -111,7 +111,7 @@ pub async fn handle(host: &Host, req: Request) -> Result<Reply> {
         Request::Forwards => Reply::Forwards { items: node.forwards() },
         Request::AddForward { device, service, listen } => Reply::Forward(app.add_forward(&device, &service, &listen).await?),
         Request::RemoveForward { id } => {
-            node.remove_forward(id)?;
+            node.remove_forward(id).await?;
             Reply::Ok
         }
         Request::Import { path, password, keyfile } => {

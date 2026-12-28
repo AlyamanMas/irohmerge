@@ -405,7 +405,7 @@ impl App {
 
     /// (Re)start the configured port forwards.
     async fn start_forwards(&self) {
-        self.node.remove_forwards(true);
+        self.node.remove_forwards(true).await;
         let mut warnings = Vec::new();
         let forwards = self.config.read().unwrap().forwards.clone();
         for f in forwards {
