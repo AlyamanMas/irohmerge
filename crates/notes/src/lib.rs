@@ -335,12 +335,12 @@ impl NotesFolder {
         self.store.kv_put(WRITTEN, &key, &postcard::to_stdvec(&list)?)
     }
 
-    /// The version a local edit is based on. Normally the one the file last had from us.
-    /// But an editor that doesn't reload files saves its (stale) copy over a newer version
-    /// we wrote meanwhile; taken as based on the newer one, that save would delete everything
-    /// added since. So of the versions we wrote since the file was last edited here, take
-    /// the one the new content is closest to. (If unsure, this keeps text: deleting exactly
-    /// what arrived meanwhile may need a second try.)
+    /// The version a local edit is based on. Normally the one the file last had. But an
+    /// editor that doesn't reload files saves its (stale) copy over a newer version we wrote
+    /// meanwhile; taken as based on the newer one, that save would delete everything added
+    /// since. So of the versions the file had (the last one saved here, and those we wrote
+    /// since), take the one the new content is closest to. (If unsure, this keeps text:
+    /// deleting exactly what arrived meanwhile takes a second try.)
     fn edit_base(&self, id: &DocId, shadow: &Shadow, content: &str) -> Result<Vec<ChangeHash>> {
         let latest = change_hashes(&shadow.heads);
         let written: Vec<Vec<[u8; 32]>> =
@@ -692,10 +692,15 @@ impl NotesFolder {
                     // Edited here after being deleted elsewhere: keep it.
                     let mut s = None;
                     let base = self.edit_base(id, shadow, content)?;
+                    let stale = base != change_hashes(&shadow.heads);
                     self.notes.edit_from_with_kv(id, &base, content, true, ORIGIN, |version| {
                         let new = Shadow { path: path.clone(), hash: h, heads: heads_of(version) };
                         let mut writes = self.shadow_writes(id, Some(&new)).unwrap_or_default();
-                        writes.push(KvWrite { table: WRITTEN, key: id.to_hex(), value: None });
+                        // The versions the file had from now on: this one (an editor may save
+                        // over later ones with it). After a stale save, none: the next save is
+                        // then taken as it is, so deleting what arrived meanwhile works too.
+                        let list: Vec<Vec<[u8; 32]>> = if stale { vec![] } else { vec![heads_of(version)] };
+                        writes.push(KvWrite { table: WRITTEN, key: id.to_hex(), value: postcard::to_stdvec(&list).ok() });
                         s = Some(new);
                         writes
                     })?;
@@ -1154,6 +1159,25 @@ mod tests {
         e.folder.reconcile().unwrap();
         assert_eq!(e.notes.read(&id).unwrap().unwrap().content, "a\nB\n");
         assert_eq!(e.folder.reconcile().unwrap(), Report::default());
+
+        // The editor's copy can also be the user's own last save.
+        std::fs::write(e.folder.abs("x.md"), "a\nB\nd\n").unwrap();
+        e.folder.reconcile().unwrap();
+        e.notes.set_content(&id, "a\nB\nd\ne\n", REMOTE).unwrap();
+        e.folder.reconcile().unwrap();
+        std::fs::write(e.folder.abs("x.md"), "A\nB\nd\n").unwrap();
+        e.folder.reconcile().unwrap();
+        assert_eq!(e.notes.read(&id).unwrap().unwrap().content, "A\nB\nd\ne\n");
+        // Deleting exactly what arrived: kept the first time (it can't be told from a stale
+        // save), deleted the second.
+        e.notes.set_content(&id, "A\nB\nd\ne\nf\n", REMOTE).unwrap();
+        e.folder.reconcile().unwrap();
+        std::fs::write(e.folder.abs("x.md"), "A\nB\nd\ne\n").unwrap();
+        e.folder.reconcile().unwrap();
+        assert_eq!(file(&e, "x.md").as_deref(), Some("A\nB\nd\ne\nf\n"));
+        std::fs::write(e.folder.abs("x.md"), "A\nB\nd\ne\n").unwrap();
+        e.folder.reconcile().unwrap();
+        assert_eq!(e.notes.read(&id).unwrap().unwrap().content, "A\nB\nd\ne\n");
     }
 
     #[test]
