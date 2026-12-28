@@ -588,8 +588,11 @@ impl App {
             let data = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
             let r = self.dav.import(dav, irohmerge_core::model::dav::DEFAULT_BOOK, &data, IMPORT)?;
             let what = if kind == DataKind::Contacts { "contact" } else { "event or task" };
-            let mut msg = format!("{} new, {} updated, {} unchanged", r.added, r.updated, r.unchanged);
-            if r.added + r.updated + r.unchanged == 1 {
+            let mut msg = format!("{} new, {} already here", r.added, r.kept + r.unchanged);
+            if r.kept > 0 {
+                msg.push_str(&format!(" ({} of them differ from the file and were kept as they are)", r.kept));
+            }
+            if r.added + r.kept + r.unchanged == 1 {
                 msg = format!("1 {what}: {msg}");
             }
             if !r.failed.is_empty() {

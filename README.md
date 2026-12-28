@@ -230,8 +230,8 @@ Nothing is locked in: every kind of data is in, or can be exported to, a standar
 | Data | Import | Export |
 |------|--------|--------|
 | Passwords | any KeePass `.kdbx` file (entries keep their UUIDs, so re-importing or importing a synced copy doesn't duplicate; entries already here keep their values and only gain missing fields and history) | a new `.kdbx` file with all entries, groups and history, protected by a password you choose. The bridged `.kdbx` file is always a full, current copy too. |
-| Contacts | `.vcf` files, e.g. a Google Contacts or phone export (contacts without a UID get one derived from their content, so importing twice doesn't duplicate) | one `.vcf` file |
-| Calendars | `.ics` files, e.g. a Google Calendar export (split into one object per event with the time zones it needs) | one `.ics` file with all events and tasks |
+| Contacts | `.vcf` files, e.g. a Google Contacts or phone export (contacts without a UID get one derived from their content, so importing twice doesn't duplicate; contacts already here are kept as they are, so an old export can't undo later changes) | one `.vcf` file |
+| Calendars | `.ics` files, e.g. a Google Calendar export (split into one object per event with the time zones it needs; events already here are kept as they are) | one `.ics` file with all events and tasks |
 | Notes | copy Markdown files into the notes folder | the notes folder is plain Markdown |
 
 ```sh

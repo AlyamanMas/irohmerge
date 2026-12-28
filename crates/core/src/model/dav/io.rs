@@ -3,7 +3,8 @@
 //!
 //! Imports are idempotent: an object's UID identifies it, and objects without a UID get one
 //! derived from their content, so importing the same file twice doesn't duplicate anything.
-//! Objects that already exist are replaced with the file's version.
+//! Objects that already exist are kept as they are, so importing an older export can't undo
+//! changes made since (as with KeePass imports: what is here wins).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,7 +18,8 @@ use crate::store::Origin;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportReport {
     pub added: usize,
-    pub updated: usize,
+    /// Already here, but different from the file: kept as they are.
+    pub kept: usize,
     pub unchanged: usize,
     /// Objects that couldn't be imported, with the reason.
     pub failed: Vec<String>,
@@ -153,11 +155,12 @@ impl Dav {
             if let Some(e) = &existing {
                 if self.get_by_id(kind, &e.id)?.is_some_and(|(cur, _)| cur == data) {
                     report.unchanged += 1;
-                    continue;
+                } else {
+                    report.kept += 1;
                 }
+                continue;
             }
             match self.put(kind, book, &href, &data, None, false, origin) {
-                Ok(_) if existing.is_some() => report.updated += 1,
                 Ok(_) => report.added += 1,
                 Err(e) => report.failed.push(format!("{uid}: {e:#}")),
             }
@@ -235,12 +238,15 @@ mod tests {
         // Like a Google Contacts export: vCard 3, no UIDs, a BOM.
         let file = "\u{feff}BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ann\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:3.0\r\nFN:Bob\r\nUID:bob-1\r\nEND:VCARD\r\n";
         let r = dav.import(DavKind::Contacts, DEFAULT_BOOK, file, O).unwrap();
-        assert_eq!((r.added, r.updated, r.unchanged), (2, 0, 0), "{r:?}");
+        assert_eq!((r.added, r.kept, r.unchanged), (2, 0, 0), "{r:?}");
         let r = dav.import(DavKind::Contacts, DEFAULT_BOOK, file, O).unwrap();
-        assert_eq!((r.added, r.updated, r.unchanged), (0, 0, 2), "{r:?}");
-        let changed = file.replace("FN:Bob", "FN:Bobby");
-        let r = dav.import(DavKind::Contacts, DEFAULT_BOOK, &changed, O).unwrap();
-        assert_eq!((r.added, r.updated, r.unchanged), (0, 1, 1), "{r:?}");
+        assert_eq!((r.added, r.kept, r.unchanged), (0, 0, 2), "{r:?}");
+        // Bob was edited here since; importing the old file again doesn't undo that.
+        let bob = dav.items(DavKind::Contacts, DEFAULT_BOOK).unwrap().into_iter().find(|i| i.uid == "bob-1").unwrap();
+        let (cur, _) = dav.get(DavKind::Contacts, DEFAULT_BOOK, &bob.href).unwrap().unwrap();
+        dav.put(DavKind::Contacts, DEFAULT_BOOK, &bob.href, &cur.replace("FN:Bob", "FN:Bobby"), None, false, O).unwrap();
+        let r = dav.import(DavKind::Contacts, DEFAULT_BOOK, file, O).unwrap();
+        assert_eq!((r.added, r.kept, r.unchanged), (0, 1, 1), "{r:?}");
         assert_eq!(dav.items(DavKind::Contacts, DEFAULT_BOOK).unwrap().len(), 2);
 
         let (out, n) = dav.export(DavKind::Contacts, None).unwrap();
