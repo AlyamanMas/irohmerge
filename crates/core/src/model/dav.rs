@@ -392,6 +392,11 @@ impl Dav {
         })
     }
 
+    /// How many item documents there are (including deleted ones), without reading them.
+    pub fn item_count(&self, kind: DavKind) -> Result<usize> {
+        Ok(self.item_docs(kind)?.len())
+    }
+
     fn item_docs(&self, kind: DavKind) -> Result<Vec<DocId>> {
         let index = index_doc(kind);
         Ok(self.store.list(kind.collection())?.into_iter().filter(|id| *id != index).collect())

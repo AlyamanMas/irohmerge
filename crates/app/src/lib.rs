@@ -459,9 +459,8 @@ impl App {
             has_kdbx_password: self.has_kdbx_password(),
             dav: self.dav_info(),
             notes: count(Collection::Notes),
-            // The index document of each kind isn't an item.
-            contacts: count(Collection::Contacts).saturating_sub(1),
-            calendar_items: count(Collection::Calendars).saturating_sub(1),
+            contacts: self.dav.item_count(irohmerge_core::model::dav::DavKind::Contacts).unwrap_or(0),
+            calendar_items: self.dav.item_count(irohmerge_core::model::dav::DavKind::Calendars).unwrap_or(0),
             warnings: self.warnings(),
             files_dir: self.node.files_dir().map(|d| d.display().to_string()),
             transfers: self.node.transfers(),
@@ -728,6 +727,7 @@ mod tests {
         std::fs::write(&vcf, "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ann\r\nEND:VCARD\r\n").unwrap();
         let msg = app.import_file(&vcf, None, None).await.unwrap();
         assert!(msg.contains("1 new"), "{msg}");
+        assert_eq!(app.overview().unwrap().contacts, 1);
         let out = dir.path().join("out.vcf");
         assert_eq!(app.export_file(DataKind::Contacts, &out, None, None, false).await.unwrap(), 1);
         assert!(std::fs::read_to_string(&out).unwrap().contains("FN:Ann"));
