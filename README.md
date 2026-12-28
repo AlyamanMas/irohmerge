@@ -304,6 +304,10 @@ kept as a history entry, so a changed password is never silently lost.
   can't connect to anyone (membership is checked on every connection), but rotating the
   group secret after a removal isn't implemented yet.
 - kdbx attachments are synced for the current version of an entry, not within history.
+- Deleting in the bridged `.kdbx` works like KeePass's recycle bin: an entry that
+  disappears from the file (even when deleted for good there, with the recycle bin turned
+  off, or because an older copy of the file was put back) moves to the Recycle Bin. Only
+  removing it from the Recycle Bin deletes it everywhere, for good.
 - Note renames are detected when a file disappears and one with identical content appears.
   Renaming and editing at once shows up as delete + create.
 - The CalDAV `calendar-query` report only filters by component type (events, tasks);

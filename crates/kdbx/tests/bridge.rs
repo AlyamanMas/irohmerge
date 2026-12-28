@@ -145,13 +145,62 @@ fn import_edit_export_roundtrip() {
     assert_eq!(item.history[0].fields[passwords::FIELD_PASSWORD].as_str(), Some("v2"));
     assert_eq!(d.bridge.reconcile().unwrap(), Default::default());
 
-    // Deleting the entry for good.
+    // An entry that disappears from the file (deleted for good in KeePass, or an older
+    // backup put back) goes to the recycle bin, and is in the file's recycle bin after.
+    let mut db = open(&d.path);
+    db.entry_mut(eid).unwrap().remove();
+    save(&db, &d.path);
+    let r = d.bridge.reconcile().unwrap();
+    assert_eq!((r.recycled_items, r.deleted_items), (1, 0), "{r:?}");
+    let item = d.pw.read(&doc).unwrap().unwrap();
+    assert!(!item.deleted);
+    assert_eq!(item.parent, Some(passwords::recycle_bin()));
+    let db = open(&d.path);
+    let bin = db.meta.recyclebin_uuid.expect("a recycle bin");
+    assert_eq!(db.entry(eid).unwrap().parent().id().uuid(), bin);
+    assert_eq!(d.bridge.reconcile().unwrap(), Default::default());
+
+    // Removing it from the recycle bin deletes it for good.
     let mut db = open(&d.path);
     db.entry_mut(eid).unwrap().remove();
     save(&db, &d.path);
     assert_eq!(d.bridge.reconcile().unwrap().deleted_items, 1);
     assert!(d.pw.read(&doc).unwrap().unwrap().deleted);
     assert_eq!(d.bridge.reconcile().unwrap(), Default::default());
+}
+
+/// Putting back an older copy of the database destroys nothing added since.
+#[test]
+fn an_older_backup_put_back_destroys_nothing() {
+    let d = dev();
+    let mut db = cheap_db();
+    let (gid, old, new) = (GroupId::new(), EntryId::new(), EntryId::new());
+    {
+        let mut root = db.root_mut();
+        let mut g = root.add_group_with_id(gid).unwrap();
+        g.name = "Work".into();
+        g.add_entry_with_id(old).unwrap().set_unprotected("Title", "Old");
+    }
+    save(&db, &d.path);
+    d.bridge.reconcile().unwrap();
+    let backup = std::fs::read(&d.path).unwrap();
+    // Added later (in KeePassXC here; it could be on another device).
+    let mut db = open(&d.path);
+    {
+        let mut g = db.group_mut(gid).unwrap();
+        let mut e = g.add_entry_with_id(new).unwrap();
+        e.set_unprotected("Title", "New");
+        e.set_protected("Password", "keep me");
+    }
+    save(&db, &d.path);
+    d.bridge.reconcile().unwrap();
+
+    std::fs::write(&d.path, backup).unwrap();
+    let r = d.bridge.reconcile().unwrap();
+    assert_eq!(r.deleted_items, 0, "{r:?}");
+    let id = DocId(*new.uuid().as_bytes());
+    assert_eq!(field(&d, &id, passwords::FIELD_PASSWORD).as_deref(), Some("keep me"));
+    assert!(open(&d.path).entry(new).is_some());
 }
 
 #[test]

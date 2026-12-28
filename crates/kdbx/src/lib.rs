@@ -89,7 +89,10 @@ struct HistSnap {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub imported_items: usize,
+    /// Items removed from the file's recycle bin: deleted for good.
     pub deleted_items: usize,
+    /// Items that disappeared from the file elsewhere: moved to the recycle bin.
+    pub recycled_items: usize,
     pub file_written: bool,
 }
 
@@ -505,12 +508,7 @@ impl KdbxBridge {
                     report.imported_items += 1;
                 }
             }
-            for (id, _) in shadows.iter().filter(|(id, _)| !in_file.contains(id)) {
-                debug!(%id, "item deleted from kdbx file");
-                self.pw.delete_permanently(id, ORIGIN)?;
-                self.store.kv_delete(SHADOW, &id.to_hex())?;
-                report.deleted_items += 1;
-            }
+            self.apply_removals(&shadows, &in_file, &mut report)?;
             shadows.retain(|id, _| in_file.contains(id));
         }
 
@@ -542,6 +540,60 @@ impl KdbxBridge {
             info!(?report, "kdbx file reconciled");
         }
         Ok(report)
+    }
+
+    /// Items that were in the file and aren't any more. As in KeePass, only what is removed
+    /// from the recycle bin is deleted for good (its keys shredded on every device). Anything
+    /// else goes to the recycle bin, so a file that lost entries some other way (an older
+    /// backup put back, another app rewriting it) can't destroy them.
+    fn apply_removals(&self, shadows: &HashMap<DocId, Shadow>, in_file: &BTreeSet<DocId>, report: &mut Report) -> Result<()> {
+        let gone: BTreeSet<DocId> = shadows.keys().filter(|id| !in_file.contains(id)).copied().collect();
+        let bin = passwords::recycle_bin();
+        // Whether an item was in the recycle bin (or is it), as the file last had it.
+        let in_bin = |id: &DocId| {
+            let mut cur = Some(*id);
+            for _ in 0..64 {
+                match cur {
+                    Some(c) if c == bin => return true,
+                    Some(c) => cur = shadows.get(&c).and_then(|s| s.parent),
+                    None => return false,
+                }
+            }
+            false
+        };
+        for id in &gone {
+            let live = self.pw.read(id)?.is_some_and(|i| !i.deleted);
+            if in_bin(id) {
+                debug!(%id, "item removed from the kdbx recycle bin");
+                self.pw.delete_permanently(id, ORIGIN)?;
+                report.deleted_items += 1;
+            } else if live && !shadows[id].parent.is_some_and(|p| gone.contains(&p)) {
+                // (Items whose group went too move along with it.)
+                debug!(%id, "item removed from the kdbx file; moving it to the recycle bin");
+                self.ensure_recycle_bin()?;
+                self.pw.set_meta(id, &MetaUpdate { parent: Some(Some(bin)), ..Default::default() }, ORIGIN)?;
+                report.recycled_items += 1;
+            }
+            self.store.kv_delete(SHADOW, &id.to_hex())?;
+        }
+        Ok(())
+    }
+
+    fn ensure_recycle_bin(&self) -> Result<()> {
+        let bin = passwords::recycle_bin();
+        if self.pw.read(&bin)?.is_some_and(|b| !b.deleted) {
+            return Ok(());
+        }
+        self.pw.ensure(&bin, ItemKind::Group, ORIGIN)?;
+        self.store.update(Collection::Passwords, &bin, ORIGIN, |d| {
+            use automerge::transaction::Transactable;
+            if matches!(automerge::ReadDoc::get(d, automerge::ROOT, "deleted")?, Some((automerge::Value::Scalar(s), _)) if s.as_bool() == Some(true)) {
+                d.put(automerge::ROOT, "deleted", false)?;
+            }
+            Ok(())
+        })?;
+        let name = BTreeMap::from([(FIELD_NAME.to_owned(), Some(PlainValue::text("Recycle Bin", false)))]);
+        self.pw.set_fields(&bin, &name, ORIGIN)
     }
 
     /// Apply one item from the file to the CRDT. Returns whether anything changed.
