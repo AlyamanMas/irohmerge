@@ -111,6 +111,26 @@ pub struct NotesFolder {
     root: PathBuf,
 }
 
+/// Whether a (valid) note path can be a file on this system. Windows reserves some
+/// names (in any folder, with any extension) and drops trailing dots and spaces.
+fn portable(rel: &str) -> bool {
+    portable_on(cfg!(windows), rel)
+}
+
+fn portable_on(windows: bool, rel: &str) -> bool {
+    if !windows {
+        return true;
+    }
+    rel.split('/').all(|part| {
+        let stem = part.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.len() == 4
+                && stem.as_bytes()[3].is_ascii_digit());
+        !reserved && !part.ends_with(['.', ' '])
+    })
+}
+
 fn hash(s: &str) -> [u8; 32] {
     *blake3::hash(s.as_bytes()).as_bytes()
 }
@@ -349,6 +369,11 @@ impl NotesFolder {
             }
             if validate_path(&note.path).is_err() {
                 warn!(doc = %note.id, path = ?note.path, "ignoring note with an unsafe path");
+                continue;
+            }
+            if !portable(&note.path) {
+                // E.g. "aux.md" from another system: Windows would write it to a device.
+                warn!(doc = %note.id, path = ?note.path, "can't keep this note as a file on this system");
                 continue;
             }
             // Two notes with the same path (created independently): the one with the
@@ -671,6 +696,17 @@ mod tests {
         e.folder.reconcile().unwrap();
         assert_eq!(std::fs::read(e.folder.abs("latin1.md")).unwrap(), b"\xff local");
         assert!(!e.notes.read(&id).unwrap().unwrap().deleted);
+    }
+
+    #[test]
+    fn windows_reserved_names_are_not_portable() {
+        for bad in ["aux.md", "dir/CON.md", "nul/x.md", "com1.md", "Lpt9.tar.md", "dir./x.md", "a /x.md"] {
+            assert!(!portable_on(true, bad), "{bad}");
+        }
+        for ok in ["auxiliary.md", "notes/con-call.md", "com10.md", "a.b.md"] {
+            assert!(portable_on(true, ok), "{ok}");
+        }
+        assert!(portable_on(false, "aux.md"));
     }
 
     #[test]
