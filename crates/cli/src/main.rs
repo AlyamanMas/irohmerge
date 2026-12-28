@@ -472,7 +472,17 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Send { device, paths } => {
             let paths = paths
                 .iter()
-                .map(|p| std::fs::canonicalize(p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display())))
+                .map(|p| {
+                    // Keep the name given (a symlink arrives under its own name), except for
+                    // `.` and `..`, which have none.
+                    let abs = absolute(p)?;
+                    if abs.file_name().is_some() && !p.ends_with("..") {
+                        std::fs::metadata(&abs).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
+                        Ok(abs)
+                    } else {
+                        std::fs::canonicalize(p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))
+                    }
+                })
                 .collect::<Result<Vec<_>>>()?;
             let Reply::Queued { count } = req(Request::SendFiles { device: device.clone(), paths, delete_after: false }).await? else {
                 bail!("unexpected reply")

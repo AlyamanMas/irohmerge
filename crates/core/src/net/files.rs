@@ -728,7 +728,8 @@ fn walk(dir: &Path, rel: &str, out: &mut Vec<(PathBuf, String)>) -> Result<()> {
         let ty = e.file_type()?;
         if ty.is_dir() {
             walk(&e.path(), &format!("{rel}/{name}"), out)?;
-        } else if ty.is_file() {
+        } else if ty.is_file() || (ty.is_symlink() && std::fs::metadata(e.path()).is_ok_and(|m| m.is_file())) {
+            // Symlinked files are sent as files; symlinked folders are skipped (loops).
             out.push((e.path(), format!("{rel}/{name}")));
         }
     }
@@ -805,6 +806,22 @@ mod tests {
         assert_eq!(safe_relative_path(".."), None);
         assert_eq!(safe_relative_path(""), None);
         assert_eq!(safe_relative_path("..."), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folders_include_symlinked_files_but_not_symlinked_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("album");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(dir.path().join("elsewhere.txt"), "x").unwrap();
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("elsewhere.txt"), root.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(&root, root.join("sub/loop")).unwrap();
+        let mut out = Vec::new();
+        walk(&root, "album", &mut out).unwrap();
+        let names: Vec<_> = out.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(names, ["album/a.txt", "album/link.txt"]);
     }
 
     #[test]
