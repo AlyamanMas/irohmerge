@@ -685,6 +685,7 @@ impl NotesFolder {
                 None => warn!(doc = %note.id, path = ?note.path, "can't keep this note as a file here"),
             }
         }
+        let placed_of: HashMap<DocId, String> = live.iter().map(|(n, p)| (n.id, p.clone())).collect();
         for (note, path) in live {
             let h = hash(&note.content);
             let saved = shadows.get(&note.id).cloned();
@@ -699,9 +700,28 @@ impl NotesFolder {
                 }
                 let (from, to) = (self.abs(&s.path), self.abs(&path));
                 if to.exists() {
-                    // The new path is still taken (e.g. by a note that moves away later in
-                    // this round): keep the file where it is and try again next round.
-                    continue;
+                    // Taken by the file of a note that moves away too (two notes swapped
+                    // names, say): each waiting for the other would never end. That file is
+                    // as synced, its text is in its note: let it go, and its note is written
+                    // anew where it belongs. Forgotten before removed: should we stop in
+                    // between, the worst is the file being taken for a new note (a copy),
+                    // never its note being deleted.
+                    let occupant = shadows
+                        .iter()
+                        .find(|(id, o)| **id != note.id && o.path == path && placed_of.get(*id).is_some_and(|p| *p != path))
+                        .map(|(id, o)| (*id, o.hash));
+                    match occupant {
+                        Some((oid, ohash)) if self.unchanged_on_disk(&path, Some(&ohash)) => {
+                            debug!(%path, "making way for a note moving here");
+                            self.set_shadow(&oid, None)?;
+                            shadows.remove(&oid);
+                            fault()?;
+                            std::fs::remove_file(&to)?;
+                        }
+                        // Taken otherwise (e.g. by a file not synced yet): keep ours where it
+                        // is and try again next round.
+                        _ => continue,
+                    }
                 }
                 if from.exists() {
                     if let Some(parent) = to.parent() {
@@ -984,7 +1004,28 @@ mod tests {
         inject_fault_after(0);
         std::fs::write(e.folder.abs("x.md"), "a\nb\nmine\nmore\n").unwrap();
         e.folder.reconcile().unwrap();
-        assert_eq!(e.notes.read(&id).unwrap().unwrap().content, "a\nb\nmine\nmore\nc\n");
+        // ("more" and "c" were added at the same place; their order depends on the devices.)
+        let mut lines: Vec<String> = e.notes.read(&id).unwrap().unwrap().content.lines().map(str::to_owned).collect();
+        lines.sort();
+        assert_eq!(lines, ["a", "b", "c", "mine", "more"]);
+    }
+
+    #[test]
+    fn notes_that_swapped_names_swap_files() {
+        let e = env();
+        let a = e.notes.create("a.md", "text of a", REMOTE).unwrap();
+        let b = e.notes.create("b.md", "text of b", REMOTE).unwrap();
+        e.folder.reconcile().unwrap();
+        e.notes.set_path(&a, "b.md", REMOTE).unwrap();
+        e.notes.set_path(&b, "a.md", REMOTE).unwrap();
+        e.folder.reconcile().unwrap();
+        assert_eq!(file(&e, "a.md").as_deref(), Some("text of b"));
+        assert_eq!(file(&e, "b.md").as_deref(), Some("text of a"));
+        assert_eq!(e.folder.reconcile().unwrap(), Report::default());
+        // And edits still reach the right note.
+        std::fs::write(e.folder.abs("a.md"), "text of b, edited").unwrap();
+        e.folder.reconcile().unwrap();
+        assert_eq!(e.notes.read(&b).unwrap().unwrap().content, "text of b, edited");
     }
 
     #[test]
