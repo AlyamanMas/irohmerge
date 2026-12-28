@@ -878,7 +878,13 @@ impl KdbxBridge {
                 // only when the entry is newer than what was synced. Entries we added to keep
                 // values safe (replaced versions, concurrent edits) are never deleted that
                 // way; that takes the app.
-                let as_synced = snap.times.modified > sh.times.1;
+                // As clocks of devices differ, also: the entry must still be (or have, in its
+                // history, as KeePassXC keeps it when you also edit) the version synced.
+                let synced_values_kept = sh.fields.iter().all(|(k, m)| snap.fields.get(k).map(|v| Self::mac(key, v)) == Some(*m))
+                    || snap.history.iter().any(|h| {
+                        sh.fields.iter().all(|(k, m)| h.fields.get(k).map(|v| Self::mac(key, v)) == Some(*m))
+                    });
+                let as_synced = snap.times.modified > sh.times.1 && synced_values_kept;
                 let removed: Vec<String> = sh
                     .history
                     .iter()
