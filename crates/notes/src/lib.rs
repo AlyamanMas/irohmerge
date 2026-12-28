@@ -255,7 +255,14 @@ impl NotesFolder {
         }
         let file_name = path.file_name().context("no file name")?.to_string_lossy().into_owned();
         let tmp = path.with_file_name(format!(".{file_name}{TMP_SUFFIX}"));
-        std::fs::write(&tmp, content)?;
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(content.as_bytes())?;
+            // On disk before it replaces the file: after a power cut, an empty file would
+            // look like the user emptied the note, and spread to every device.
+            f.sync_all()?;
+        }
         std::fs::rename(&tmp, &path)?;
         Ok(())
     }
@@ -300,6 +307,17 @@ impl NotesFolder {
             let h = hash(content);
             if let Some(id) = by_path.get(path) {
                 let shadow = &shadows[id];
+                if shadow.hash != h
+                    && let Some(n) = self.notes.read(id)?.filter(|n| !n.deleted && n.content == *content)
+                {
+                    // The file already has the note's current content (e.g. we wrote it and
+                    // stopped before recording that): not an edit. Applying it as one would
+                    // insert the same text a second time.
+                    let s = Shadow { path: path.clone(), hash: h, heads: heads_of(&n.heads) };
+                    self.set_shadow(id, Some(&s))?;
+                    shadows.insert(*id, s);
+                    continue;
+                }
                 if shadow.hash != h {
                     debug!(%path, "local edit");
                     self.notes.edit_from(id, &change_hashes(&shadow.heads), content, ORIGIN)?;
@@ -711,6 +729,20 @@ mod tests {
             assert!(portable_on(true, ok), "{ok}");
         }
         assert!(portable_on(false, "aux.md"));
+    }
+
+    #[test]
+    fn a_crash_after_writing_a_file_doesnt_duplicate_text() {
+        let e = env();
+        let id = e.notes.create("x.md", "first line\n", REMOTE).unwrap();
+        e.folder.reconcile().unwrap();
+        e.notes.set_content(&id, "first line\nsecond line\n", REMOTE).unwrap();
+        // The export wrote the file, then the app stopped before recording it.
+        e.folder.write_file("x.md", "first line\nsecond line\n").unwrap();
+        e.folder.reconcile().unwrap();
+        assert_eq!(e.notes.read(&id).unwrap().unwrap().content, "first line\nsecond line\n");
+        assert_eq!(file(&e, "x.md").as_deref(), Some("first line\nsecond line\n"));
+        assert_eq!(e.folder.reconcile().unwrap(), Report::default());
     }
 
     #[test]
