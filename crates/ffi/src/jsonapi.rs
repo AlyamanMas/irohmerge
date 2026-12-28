@@ -23,6 +23,26 @@ pub const ORIGIN: Origin = Origin::Local("android");
 /// Name under which the versions the Android providers hold are tracked.
 const CONSUMER: &str = "android";
 
+/// A subscription to the host's events that lives across calls, so nothing that happens
+/// between two waits (while the caller handles the last result) is missed.
+struct Subscription {
+    host: std::sync::Weak<irohmerge_app::host::Host>,
+    rx: tokio::sync::broadcast::Receiver<HostEvent>,
+}
+
+static CHANGES: std::sync::Mutex<Option<Subscription>> = std::sync::Mutex::new(None);
+static RECEIVED: std::sync::Mutex<Option<Subscription>> = std::sync::Mutex::new(None);
+
+/// Take the subscription for `slot` (a fresh one if there is none, or the host changed).
+fn take_subscription(slot: &std::sync::Mutex<Option<Subscription>>) -> Result<Subscription> {
+    let host = runtime::host()?;
+    let current = slot.lock().unwrap().take();
+    Ok(match current {
+        Some(s) if s.host.upgrade().is_some_and(|h| std::sync::Arc::ptr_eq(&h, &host)) => s,
+        _ => Subscription { host: std::sync::Arc::downgrade(&host), rx: host.subscribe() },
+    })
+}
+
 fn kind(args: &Value) -> Result<DavKind> {
     match args["kind"].as_str() {
         Some("contacts") => Ok(DavKind::Contacts),
@@ -136,7 +156,8 @@ pub fn dispatch(method: &str, args: Value) -> Result<Value> {
             // Blocks the calling (background) thread until contacts or calendars changed on
             // another device, or the timeout passes. Returns the changed collections.
             let timeout = Duration::from_millis(args["timeoutMs"].as_u64().unwrap_or(60_000));
-            let mut rx = runtime::host()?.subscribe();
+            let mut sub = take_subscription(&CHANGES)?;
+            let rx = &mut sub.rx;
             let changed = RT.block_on(async move {
                 let mut changed = std::collections::BTreeSet::new();
                 let deadline = tokio::time::Instant::now() + timeout;
@@ -154,22 +175,25 @@ pub fn dispatch(method: &str, args: Value) -> Result<Value> {
                         {
                             changed.insert(collection.to_string());
                         }
-                        Ok(Ok(HostEvent::Started)) => {
+                        // Missed events may have been anything: sync both.
+                        Ok(Ok(HostEvent::Started)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
                             changed.insert("contacts".into());
                             changed.insert("calendars".into());
                         }
-                        Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                        Ok(Ok(_)) => {}
                         Ok(Err(_)) | Err(_) => return changed,
                     }
                 }
             });
+            *CHANGES.lock().unwrap() = Some(sub);
             json!(changed.into_iter().collect::<Vec<_>>())
         }
         "waitForReceived" => {
             // Blocks until files were received from another device (for notifications),
             // or the timeout passes. Returns the received files.
             let timeout = Duration::from_millis(args["timeoutMs"].as_u64().unwrap_or(60_000));
-            let mut rx = runtime::host()?.subscribe();
+            let mut sub = take_subscription(&RECEIVED)?;
+            let rx = &mut sub.rx;
             let received = RT.block_on(async move {
                 let mut got = Vec::new();
                 let deadline = tokio::time::Instant::now() + timeout;
@@ -190,6 +214,7 @@ pub fn dispatch(method: &str, args: Value) -> Result<Value> {
                     }
                 }
             });
+            *RECEIVED.lock().unwrap() = Some(sub);
             let app = runtime::app()?;
             let names: std::collections::HashMap<_, _> =
                 app.node.status()?.peers.into_iter().map(|p| (p.id, p.name)).collect();
@@ -247,6 +272,10 @@ mod tests {
         // Changes made through this API don't wake the waiter (they came from Android).
         assert_eq!(call("waitForChange", json!({"timeoutMs": 200})), json!([]));
         assert_eq!(call("waitForReceived", json!({"timeoutMs": 100})), json!([]));
+        // A change from elsewhere made between two waits is reported by the next one.
+        let card2 = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:u2\r\nFN:Bo\r\nEND:VCARD\r\n";
+        runtime::app().unwrap().dav.put(DavKind::Contacts, "default", "u2.vcf", card2, None, false, Origin::Local("elsewhere")).unwrap();
+        assert_eq!(call("waitForChange", json!({"timeoutMs": 2000})), json!(["contacts"]));
         assert!(dispatch("nope", json!({})).is_err());
         assert!(dispatch("davBooks", json!({"kind": "bogus"})).is_err());
         call("stop", json!({}));
