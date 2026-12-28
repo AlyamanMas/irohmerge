@@ -473,6 +473,9 @@ impl KdbxBridge {
 
     /// Run one reconciliation round. Requires the vault to be unlocked.
     pub fn reconcile(&self) -> Result<Report> {
+        // One round at a time in the process (see the notes bridge for why).
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         if !self.pw.vault().is_unlocked() {
             bail!("the password vault is locked");
         }

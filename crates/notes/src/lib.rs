@@ -270,6 +270,10 @@ impl NotesFolder {
     }
 
     pub fn reconcile(&self) -> Result<Report> {
+        // One round at a time in the process: after a restart, a round of the old instance
+        // (which can't be aborted mid-way) may still be running on the same state.
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let mut report = Report::default();
         self.check_folder()?;
         let scan = self.scan()?;
