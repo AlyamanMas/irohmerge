@@ -213,3 +213,52 @@ async fn pair_and_reconnect_without_any_discovery() {
     assert!(now - seen < 30_000, "{seen} vs {now}");
     b.shutdown().await;
 }
+
+/// A document that can't be loaded (damaged on disk) mustn't stop everything else from
+/// syncing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_document_doesnt_stop_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let lookup = iroh::address_lookup::MemoryLookup::new();
+    let a = node(&dir, "alpha", &lookup).await;
+    let b = node(&dir, "beta", &lookup).await;
+    b.join(&a.invite().code, false).await.unwrap();
+    eventually("connected", || connected(&a) == 1 && connected(&b) == 1).await;
+    // Both have a note that is then damaged on beta's disk.
+    let bad = DocId::random();
+    a.store().update(Collection::Notes, &bad, Origin::Local("test"), |d| Ok(d.put(ROOT, "v", "x")?)).unwrap();
+    eventually("note synced", || note_value(&b, &bad).as_deref() == Some("x")).await;
+    b.shutdown().await;
+    drop(b);
+    {
+        // The store is released once the old node's tasks have ended.
+        let mut db = None;
+        for _ in 0..100 {
+            match redb::Database::open(dir.path().join("beta/store.redb")) {
+                Ok(d) => {
+                    db = Some(d);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+        let db = db.expect("store released");
+        let tx = db.begin_write().unwrap();
+        {
+            let mut t = tx.open_table(redb::TableDefinition::<&str, &[u8]>::new("docs")).unwrap();
+            t.insert(format!("notes/{}", bad.to_hex()).as_str(), &b"damaged"[..]).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    // A change to the damaged note, and other changes, while beta is away.
+    a.store().update(Collection::Notes, &bad, Origin::Local("test"), |d| Ok(d.put(ROOT, "v", "y")?)).unwrap();
+    let good = DocId::random();
+    a.store().update(Collection::Notes, &good, Origin::Local("test"), |d| Ok(d.put(ROOT, "v", "fine")?)).unwrap();
+    let b = node(&dir, "beta", &lookup).await;
+    eventually("other notes still sync", || note_value(&b, &good).as_deref() == Some("fine")).await;
+    let later = DocId::random();
+    b.store().update(Collection::Notes, &later, Origin::Local("test"), |d| Ok(d.put(ROOT, "v", "back")?)).unwrap();
+    eventually("and the other way", || note_value(&a, &later).as_deref() == Some("back")).await;
+    a.shutdown().await;
+    b.shutdown().await;
+}

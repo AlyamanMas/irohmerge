@@ -14,7 +14,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use automerge::sync::{Message as AmMessage, State as AmState, SyncDoc};
 use iroh::endpoint::Connection;
 use serde::{Deserialize, Serialize};
@@ -254,7 +254,11 @@ impl Session {
     fn send_manifest(&mut self, c: Collection) -> Result<()> {
         let mut docs = Vec::new();
         for id in self.ctx.store.list(c)? {
-            docs.push((id, self.ctx.store.heads_digest(c, &id)?));
+            match self.ctx.store.heads_digest(c, &id) {
+                Ok(d) => docs.push((id, d)),
+                // One unreadable document mustn't stop the others from syncing.
+                Err(e) => warn!(doc = %id, "leaving a document out of sync: {e:#}"),
+            }
         }
         if c == Collection::Passwords && self.passwords_ready() {
             let vault = self.ctx.passwords.vault();
@@ -290,7 +294,8 @@ impl Session {
                 let theirs: HashMap<DocId, [u8; 32]> = docs.into_iter().collect();
                 let ours: HashSet<DocId> = self.ctx.store.list(collection)?.into_iter().collect();
                 for (id, digest) in &theirs {
-                    let differs = !ours.contains(id) || self.ctx.store.heads_digest(collection, id)? != *digest;
+                    // (A document that can't be read here differs, and push_doc skips it.)
+                    let differs = !ours.contains(id) || self.ctx.store.heads_digest(collection, id).ok() != Some(*digest);
                     if differs {
                         self.push_doc(collection, *id)?;
                     }
@@ -306,9 +311,15 @@ impl Session {
                 if collection == Collection::Passwords && !self.passwords_ready() {
                     return Ok(());
                 }
-                let msg = AmMessage::decode(&data).context("decoding sync message")?;
+                let msg = match AmMessage::decode(&data) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        warn!(%doc, "invalid sync message: {e}");
+                        return Ok(());
+                    }
+                };
                 let state = self.states.entry((collection, doc)).or_default();
-                let (reply, in_sync) = self.ctx.store.update(collection, &doc, Origin::Remote(self.peer), |d| {
+                let result = self.ctx.store.update(collection, &doc, Origin::Remote(self.peer), |d| {
                     d.sync().receive_sync_message(state, msg)?;
                     let reply = d.sync().generate_sync_message(state);
                     let in_sync = state.their_heads.as_ref().is_some_and(|h| {
@@ -318,7 +329,18 @@ impl Session {
                         theirs == ours
                     });
                     Ok((reply, in_sync))
-                })?;
+                });
+                let (reply, in_sync) = match result {
+                    Ok(r) => r,
+                    Err(e) => {
+                        // E.g. a damaged document here, or a full disk: skip this document
+                        // (it is tried again on the next connection), sync the others.
+                        warn!(%doc, "syncing a document failed: {e:#}");
+                        self.states.remove(&(collection, doc));
+                        self.pending.remove(&(collection, doc));
+                        return Ok(());
+                    }
+                };
                 if in_sync {
                     self.pending.remove(&(collection, doc));
                 } else {
@@ -383,10 +405,14 @@ impl Session {
             self.send_keys(&doc)?;
         }
         let state = self.states.entry((collection, doc)).or_default();
-        let msg = self
-            .ctx
-            .store
-            .read(collection, &doc, |d| d.sync().generate_sync_message(state))?
+        let ours = match self.ctx.store.read(collection, &doc, |d| d.sync().generate_sync_message(state)) {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(%doc, "leaving a document out of sync: {e:#}");
+                return Ok(());
+            }
+        };
+        let msg = ours
             .flatten()
             // A document we don't have: an empty one asks the peer for everything.
             .or_else(|| automerge::AutoCommit::new().sync().generate_sync_message(state));
