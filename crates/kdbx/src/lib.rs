@@ -53,6 +53,8 @@ const FILE: &str = "kdbx-file";
 /// process stops before they are saved, the next round can tell our own write from an edit
 /// (and doesn't apply what we wrote as if it were new, undoing changes made since).
 const PENDING: &str = "kdbx-pending";
+/// Deletions recorded in the file that were already handled ("uuid:time").
+const TOMBSTONES: &str = "kdbx-tombstones";
 /// Hashes of file versions seen (read or written), to recognize an older copy put back.
 const SEEN: &str = "kdbx-seen";
 const SEEN_KEEP: u64 = 500;
@@ -604,9 +606,20 @@ impl KdbxBridge {
                     report.imported_items += 1;
                 }
             }
-            let deleted: BTreeSet<DocId> = db.deleted_objects.keys().map(|u| DocId(*u.as_bytes())).collect();
+            // Deletions the file records (see apply_removals), each acted on once: an older
+            // copy of the file can bring back one that was already handled (and declined).
+            let mut deleted: BTreeSet<DocId> = BTreeSet::new();
+            let mut handled: Vec<KvWrite> = Vec::new();
+            for (uuid, time) in &db.deleted_objects {
+                let k = format!("{}:{}", data_encoding::HEXLOWER.encode(uuid.as_bytes()), to_ms(*time));
+                if self.store.kv_get(TOMBSTONES, &k)?.is_none() {
+                    deleted.insert(DocId(*uuid.as_bytes()));
+                    handled.push(KvWrite { table: TOMBSTONES, key: k, value: Some(vec![]) });
+                }
+            }
             fault()?;
             self.apply_removals(&key, &shadows, &in_file, &deleted, &mut report)?;
+            self.store.kv_write(&handled)?;
             shadows.retain(|id, _| in_file.contains(id));
             self.seen(hash)?;
         }
@@ -698,7 +711,10 @@ impl KdbxBridge {
             let live = current.is_some();
             let changed_since = current.is_some_and(|i| {
                 let now: BTreeMap<String, [u8; 32]> = i.fields.iter().map(|(k, v)| (k.clone(), Self::mac(key, v))).collect();
-                now != shadows[id].fields
+                // (Including history the file never had, e.g. a value that lost a
+                // concurrent edit.)
+                let seen: BTreeSet<&String> = shadows[id].history.values().collect();
+                now != shadows[id].fields || i.history.iter().any(|h| !seen.contains(&h.id))
             });
             if in_bin(id) && !deleted.contains(id) {
                 debug!(%id, "item missing from the kdbx recycle bin without being deleted there; keeping it");
@@ -975,6 +991,12 @@ impl KdbxBridge {
             let parent_id = GroupId::from_uuid(ids.uuid(&parent));
             let map = self.export_entry(db, e, parent_id)?;
             history_map.insert(e.id, map);
+        }
+
+        // An item that's back (deleted in the file, but kept or restored) isn't deleted.
+        let back: Vec<Uuid> = db.deleted_objects.keys().filter(|u| live.contains_key(&DocId(*u.as_bytes()))).copied().collect();
+        for u in back {
+            db.deleted_objects.remove(&u);
         }
 
         // Remove what the CRDT doesn't have (any more).
