@@ -350,3 +350,55 @@ fn switching_databases_deletes_nothing() {
         assert!(open(&other).entry(EntryId::from_uuid(uuid::Uuid::from_bytes(id.0))).unwrap().get_title() == Some("Mail 2"));
     }
 }
+
+fn history_passwords(d: &Dev, id: &DocId) -> Vec<String> {
+    d.pw.read(id)
+        .unwrap()
+        .unwrap()
+        .history
+        .iter()
+        .filter_map(|h| h.fields.get(passwords::FIELD_PASSWORD).and_then(|v| v.as_str()).map(str::to_owned))
+        .collect()
+}
+
+/// Neither an older copy of the file nor an edit made at the same time as one elsewhere
+/// destroys the newer value: it is kept in the history.
+#[test]
+fn replaced_values_stay_in_the_history() {
+    let d = dev();
+    let mut db = cheap_db();
+    let eid = EntryId::new();
+    {
+        let mut root = db.root_mut();
+        let mut e = root.add_entry_with_id(eid).unwrap();
+        e.set_unprotected("Title", "Bank");
+        e.set_protected("Password", "v1");
+        e.times.last_modification = Some(chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap().naive_utc());
+    }
+    save(&db, &d.path);
+    d.bridge.reconcile().unwrap();
+    let id = DocId(*eid.uuid().as_bytes());
+    let backup = std::fs::read(&d.path).unwrap();
+
+    // Changed later, then the older copy is put back: v2 stays in the history.
+    let mut db = open(&d.path);
+    keepassxc_edit(&mut db, eid, "Password", "v2", 60);
+    save(&db, &d.path);
+    d.bridge.reconcile().unwrap();
+    std::fs::write(&d.path, &backup).unwrap();
+    d.bridge.reconcile().unwrap();
+    assert_eq!(field(&d, &id, passwords::FIELD_PASSWORD).as_deref(), Some("v1"));
+    assert!(history_passwords(&d, &id).contains(&"v2".to_owned()), "{:?}", history_passwords(&d, &id));
+
+    // Changed on another device (v3) and in KeePassXC (v4) before the two met: v4 wins,
+    // v3 stays in the history.
+    d.pw.set_fields(&id, &BTreeMap::from([(passwords::FIELD_PASSWORD.to_owned(), Some(PlainValue::text("v3", true)))]), REMOTE)
+        .unwrap();
+    let mut db = open(&d.path);
+    keepassxc_edit(&mut db, eid, "Password", "v4", 3600);
+    save(&db, &d.path);
+    d.bridge.reconcile().unwrap();
+    assert_eq!(field(&d, &id, passwords::FIELD_PASSWORD).as_deref(), Some("v4"));
+    assert!(history_passwords(&d, &id).contains(&"v3".to_owned()), "{:?}", history_passwords(&d, &id));
+    assert_eq!(d.bridge.reconcile().unwrap(), Default::default());
+}

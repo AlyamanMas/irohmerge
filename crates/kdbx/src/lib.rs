@@ -662,6 +662,22 @@ impl KdbxBridge {
                         Ok(())
                     })?;
                 }
+                if !updates.is_empty()
+                    && let Some(cur) = current.as_ref().filter(|c| !c.deleted)
+                {
+                    // The version being replaced must stay recoverable when it isn't what the
+                    // file had before: either the file is older than what was synced (an older
+                    // copy put back), or the values changed on another device in the meantime
+                    // (edited on both sides). Otherwise its values would be shredded.
+                    let older = snap.times.modified < sh.times.1;
+                    let changed_elsewhere = updates.keys().any(|k| cur.fields.get(k).map(|v| Self::mac(key, v)) != sh.fields.get(k).copied());
+                    if older || changed_elsewhere {
+                        debug!(id = %snap.id, older, changed_elsewhere, "keeping the replaced version in the history");
+                        let hid = format!("kept-{}", &DocId::random().to_hex()[..16]);
+                        let time = if cur.times.modified > 0 { cur.times.modified } else { snap.times.modified };
+                        self.pw.add_history(&snap.id, &hid, time, &cur.fields, ORIGIN)?;
+                    }
+                }
                 if !updates.is_empty() {
                     debug!(id = %snap.id, fields = updates.len(), "local kdbx edit");
                     self.pw.set_fields(&snap.id, &updates, ORIGIN)?;
